@@ -94,49 +94,98 @@ void handle_read(int client, const char *filename) {
     free(content);
 }
 
-void handle_write(int client, const char *filename, const char *newcontent) {
-    char *old = load_file(filename);
-    if (old) save_snapshot(filename, old);
+// void handle_write(int client, const char *filename, const char *newcontent) {
+//     char *old = load_file(filename);
+//     if (old) save_snapshot(filename, old);
 
-    save_file(filename, newcontent);
+//     save_file(filename, newcontent);
 
+//     send_json(client, "{ \"status\":\"OK\", \"msg\":\"WRITE DONE\" }");
+// }
+
+void handle_write(int client, const char *filename, int sentence_index, const char *new_sentence) {
+    char *content = load_file(filename);
+    if (!content) {
+        send_json(client, "{ \"status\":\"ERR\", \"reason\":\"FILE_NOT_FOUND\" }");
+        return;
+    }
+
+    // Save snapshot before modifying
+    save_snapshot(filename, content);
+    // ---- Split into sentences (keeping punctuation AND following spaces) ----
+    char *sentences[512];
+    int count = 0;
+    char *p = content;
+    char *start = p;
+    while (*p) {
+        if (*p == '.' || *p == '!' || *p == '?') {
+            p++; 
+            while (*p == ' ')
+            {
+                p++;
+            }
+            int length = p - start;
+            sentences[count] = malloc(length + 1);
+            strncpy(sentences[count], start, length);
+            sentences[count][length] = '\0';
+
+            count++;
+            start = p;
+        } else {
+            p++;
+        }
+    }
+    // Validate index
+    if (sentence_index < 0 || sentence_index >= count) {
+        send_json(client, "{ \"status\":\"ERR\", \"reason\":\"INVALID_SENTENCE_INDEX\" }");
+        free(content);
+        return;
+    }
+    // ---- Replace target sentence ----
+    free(sentences[sentence_index]);
+
+    // Ensure replaced sentence ends with a space unless it's the last sentence
+    char formatted[MAX_MSG];
+    if (sentence_index == count - 1) {
+        snprintf(formatted, sizeof(formatted), "%s", new_sentence); // last sentence → no forced space
+    } else {
+        snprintf(formatted, sizeof(formatted), "%s ", new_sentence); // middle sentences → keep trailing space
+    }
+    sentences[sentence_index] = strdup(formatted);
+    // ---- Rebuild entire file exactly ----
+    char new_file[MAX_MSG] = "";
+    for (int i = 0; i < count; i++) {
+        strcat(new_file, sentences[i]);
+        free(sentences[i]);
+    }
+    save_file(filename, new_file);
+    free(content);
     send_json(client, "{ \"status\":\"OK\", \"msg\":\"WRITE DONE\" }");
 }
 
-//understand this part later
-void parse_and_handle(int client, char *buf) {
-    char cmd[32], filename[MAX_FILENAME], content[MAX_MSG];
 
-    if (sscanf(buf, "{ \"cmd\":\"READ\", \"filename\":\"%[^\"]\" }", filename) == 1) {
+
+void parse_and_handle(int client, char *buf) {
+    char filename[MAX_FILENAME], content[MAX_MSG];
+    int sentence_index;
+    // READ
+    if (sscanf(buf,
+               "{ \"cmd\":\"READ\", \"filename\":\"%[^\"]\" }",
+               filename) == 1) {
         handle_read(client, filename);
         return;
     }
-
+    // WRITE with sentence index
     if (sscanf(buf,
-               "{ \"cmd\":\"WRITE\", \"filename\":\"%[^\"]\", \"content\":\"%[^\"]\" }",
-               filename, content) == 2) {
-        handle_write(client, filename, content);
+               "{ \"cmd\":\"WRITE\", \"filename\":\"%[^\"]\", \"sentence\": %d, \"content\":\"%[^\"]\" }",
+               filename, &sentence_index, content) == 3) {
+        handle_write(client, filename, sentence_index, content);
         return;
     }
-
+    // Unknown command
     send_json(client, "{ \"status\":\"ERR\", \"reason\":\"UNKNOWN_CMD\" }");
-
 }
-//till here
 
-// void handle_client(int client_sock) {
-//     char buffer[MAX_MSG];
-//     while(1)
-//     {
-//         memset(buffer, 0, sizeof(buffer));
-//         int bytes_read = read(client_sock, buffer, sizeof(buffer) - 1);
-//         if(bytes_read<=0) break;
-//     }
-//     // buffer[strcspn(buffer, "\r\n")];
-//     read(client_sock, buffer, sizeof(buffer));
-//     printf("[SS] Received: %s\n", buffer);
-//     parse_and_handle(client_sock, buffer);
-// }
 
 void handle_client(int client_sock) {
     char buffer[MAX_MSG];
