@@ -15,6 +15,38 @@ All responses contain at least:
   "username": "alice"
 }
 
+---
+
+## Storage Server → Name Server
+
+### Register Storage Server
+{
+  "cmd": "register_ss",
+  "ip": "127.0.0.1",
+  "nm_port": 9000,
+  "client_port": 9100,
+  "files": ["file1.txt", "file2.txt", "dir/file3.txt"]
+}
+
+---
+
+## Name Server → Storage Server
+
+### Create File
+{
+  "cmd": "CREATE",
+  "filename": "newfile.txt",
+  "owner": "alice"
+}
+
+### Delete File
+{
+  "cmd": "DELETE",
+  "filename": "oldfile.txt"
+}
+
+---
+
 ### VIEW (with flags -a, -l, -al)
 {
   "cmd": "VIEW",

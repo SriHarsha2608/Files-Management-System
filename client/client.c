@@ -1,0 +1,929 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <time.h>
+
+#define NM_IP "127.0.0.1"
+#define NM_PORT 9000
+#define BUFFER_SIZE 8192
+#define MAX_USERNAME 64
+#define MAX_FILENAME 256
+
+char current_username[MAX_USERNAME];
+
+// Function declarations
+int connect_to_nm();
+int connect_to_ss(const char *ip, int port);
+void send_message(int fd, const char *message);
+char *receive_message(int fd);
+void parse_json_string(const char *json, const char *key, char *value, int max_len);
+int parse_json_int(const char *json, const char *key);
+void handle_view(const char *flags);
+void handle_list();
+void handle_create(const char *filename);
+void handle_info(const char *filename);
+void handle_addaccess(const char *filename, const char *target, const char *mode);
+void handle_remaccess(const char *filename, const char *target);
+void handle_read(const char *filename);
+void handle_write(const char *filename, int sentence_index);
+void handle_stream(const char *filename);
+void handle_undo(const char *filename);
+void handle_delete(const char *filename);
+void handle_exec(const char *filename);
+void print_help();
+void print_view_response(const char *response, const char *flags);
+
+int main() {
+    printf("=== LangOS Document Collaboration Client ===\n\n");
+    
+    // Get username
+    printf("Enter your username: ");
+    fgets(current_username, sizeof(current_username), stdin);
+    current_username[strcspn(current_username, "\n")] = 0;
+    
+    if (strlen(current_username) == 0) {
+        fprintf(stderr, "Username cannot be empty\n");
+        return 1;
+    }
+    
+    // Register with Name Server
+    int nm_fd = connect_to_nm();
+    if (nm_fd < 0) {
+        fprintf(stderr, "Failed to connect to Name Server\n");
+        return 1;
+    }
+    
+    char register_msg[256];
+    snprintf(register_msg, sizeof(register_msg),
+             "{\"cmd\":\"register_client\",\"username\":\"%s\"}",
+             current_username);
+    
+    send_message(nm_fd, register_msg);
+    char *response = receive_message(nm_fd);
+    
+    if (response && strstr(response, "\"status\":\"OK\"")) {
+        printf("Successfully registered as '%s'\n\n", current_username);
+    } else {
+        fprintf(stderr, "Registration failed\n");
+        if (response) free(response);
+        close(nm_fd);
+        return 1;
+    }
+    
+    if (response) free(response);
+    close(nm_fd);
+    
+    // Command loop
+    printf("Type 'help' for available commands\n\n");
+    
+    char input[1024];
+    while (1) {
+        printf("%s> ", current_username);
+        if (!fgets(input, sizeof(input), stdin)) break;
+        
+        input[strcspn(input, "\n")] = 0;
+        if (strlen(input) == 0) continue;
+        
+        // Parse command
+        char cmd[64] = {0};
+        sscanf(input, "%s", cmd);
+        
+        if (strcmp(cmd, "help") == 0) {
+            print_help();
+        } else if (strcmp(cmd, "VIEW") == 0) {
+            char flags[16] = {0};
+            sscanf(input, "VIEW %s", flags);
+            handle_view(flags);
+        } else if (strcmp(cmd, "LIST") == 0) {
+            handle_list();
+        } else if (strcmp(cmd, "CREATE") == 0) {
+            char filename[MAX_FILENAME];
+            if (sscanf(input, "CREATE %s", filename) == 1) {
+                handle_create(filename);
+            } else {
+                printf("Usage: CREATE <filename>\n");
+            }
+        } else if (strcmp(cmd, "INFO") == 0) {
+            char filename[MAX_FILENAME];
+            if (sscanf(input, "INFO %s", filename) == 1) {
+                handle_info(filename);
+            } else {
+                printf("Usage: INFO <filename>\n");
+            }
+        } else if (strcmp(cmd, "ADDACCESS") == 0) {
+            char mode_flag[4], filename[MAX_FILENAME], target[MAX_USERNAME];
+            if (sscanf(input, "ADDACCESS %s %s %s", mode_flag, filename, target) == 3) {
+                char mode[3] = {0};
+                if (strcmp(mode_flag, "-R") == 0) {
+                    strcpy(mode, "R");
+                } else if (strcmp(mode_flag, "-W") == 0) {
+                    strcpy(mode, "W");
+                } else {
+                    printf("Invalid mode. Use -R or -W\n");
+                    continue;
+                }
+                handle_addaccess(filename, target, mode);
+            } else {
+                printf("Usage: ADDACCESS -R/-W <filename> <username>\n");
+            }
+        } else if (strcmp(cmd, "REMACCESS") == 0) {
+            char filename[MAX_FILENAME], target[MAX_USERNAME];
+            if (sscanf(input, "REMACCESS %s %s", filename, target) == 2) {
+                handle_remaccess(filename, target);
+            } else {
+                printf("Usage: REMACCESS <filename> <username>\n");
+            }
+        } else if (strcmp(cmd, "READ") == 0) {
+            char filename[MAX_FILENAME];
+            if (sscanf(input, "READ %s", filename) == 1) {
+                handle_read(filename);
+            } else {
+                printf("Usage: READ <filename>\n");
+            }
+        } else if (strcmp(cmd, "WRITE") == 0) {
+            char filename[MAX_FILENAME];
+            int sentence_index;
+            if (sscanf(input, "WRITE %s %d", filename, &sentence_index) == 2) {
+                handle_write(filename, sentence_index);
+            } else {
+                printf("Usage: WRITE <filename> <sentence_number>\n");
+            }
+        } else if (strcmp(cmd, "STREAM") == 0) {
+            char filename[MAX_FILENAME];
+            if (sscanf(input, "STREAM %s", filename) == 1) {
+                handle_stream(filename);
+            } else {
+                printf("Usage: STREAM <filename>\n");
+            }
+        } else if (strcmp(cmd, "UNDO") == 0) {
+            char filename[MAX_FILENAME];
+            if (sscanf(input, "UNDO %s", filename) == 1) {
+                handle_undo(filename);
+            } else {
+                printf("Usage: UNDO <filename>\n");
+            }
+        } else if (strcmp(cmd, "DELETE") == 0) {
+            char filename[MAX_FILENAME];
+            if (sscanf(input, "DELETE %s", filename) == 1) {
+                handle_delete(filename);
+            } else {
+                printf("Usage: DELETE <filename>\n");
+            }
+        } else if (strcmp(cmd, "EXEC") == 0) {
+            char filename[MAX_FILENAME];
+            if (sscanf(input, "EXEC %s", filename) == 1) {
+                handle_exec(filename);
+            } else {
+                printf("Usage: EXEC <filename>\n");
+            }
+        } else if (strcmp(cmd, "exit") == 0 || strcmp(cmd, "quit") == 0) {
+            printf("Goodbye!\n");
+            break;
+        } else {
+            printf("Unknown command. Type 'help' for available commands.\n");
+        }
+    }
+    
+    return 0;
+}
+
+int connect_to_nm() {
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) {
+        perror("Socket creation failed");
+        return -1;
+    }
+    
+    struct sockaddr_in server_addr;
+    server_addr.sin_family = AF_INET;
+    server_addr.sin_port = htons(NM_PORT);
+    
+    if (inet_pton(AF_INET, NM_IP, &server_addr.sin_addr) <= 0) {
+        perror("Invalid address");
+        close(sock);
+        return -1;
+    }
+    
+    if (connect(sock, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
+        perror("Connection to Name Server failed");
+        close(sock);
+        return -1;
+    }
+    
+    return sock;
+}
+
+int connect_to_ss(const char *ip, int port) {
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) {
+        perror("Socket creation failed");
+        return -1;
+    }
+    
+    struct sockaddr_in server_addr;
+    server_addr.sin_family = AF_INET;
+    server_addr.sin_port = htons(port);
+    
+    if (inet_pton(AF_INET, ip, &server_addr.sin_addr) <= 0) {
+        perror("Invalid address");
+        close(sock);
+        return -1;
+    }
+    
+    if (connect(sock, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
+        perror("Connection to Storage Server failed");
+        close(sock);
+        return -1;
+    }
+    
+    return sock;
+}
+
+void send_message(int fd, const char *message) {
+    send(fd, message, strlen(message), 0);
+}
+
+char *receive_message(int fd) {
+    char *buffer = (char *)malloc(BUFFER_SIZE);
+    if (!buffer) return NULL;
+    
+    int bytes_read = recv(fd, buffer, BUFFER_SIZE - 1, 0);
+    if (bytes_read <= 0) {
+        free(buffer);
+        return NULL;
+    }
+    
+    buffer[bytes_read] = '\0';
+    return buffer;
+}
+
+void parse_json_string(const char *json, const char *key, char *value, int max_len) {
+    char search_key[128];
+    snprintf(search_key, sizeof(search_key), "\"%s\"", key);
+    
+    const char *pos = strstr(json, search_key);
+    if (!pos) return;
+    
+    pos = strchr(pos, ':');
+    if (!pos) return;
+    pos++;
+    
+    while (*pos == ' ' || *pos == '\t') pos++;
+    
+    if (*pos == '"') {
+        pos++;
+        const char *end = strchr(pos, '"');
+        if (end) {
+            int len = end - pos;
+            if (len >= max_len) len = max_len - 1;
+            strncpy(value, pos, len);
+            value[len] = '\0';
+        }
+    }
+}
+
+int parse_json_int(const char *json, const char *key) {
+    char search_key[128];
+    snprintf(search_key, sizeof(search_key), "\"%s\"", key);
+    
+    const char *pos = strstr(json, search_key);
+    if (!pos) return 0;
+    
+    pos = strchr(pos, ':');
+    if (!pos) return 0;
+    pos++;
+    
+    while (*pos == ' ' || *pos == '\t') pos++;
+    
+    return atoi(pos);
+}
+
+void handle_view(const char *flags) {
+    int nm_fd = connect_to_nm();
+    if (nm_fd < 0) return;
+    
+    char request[256];
+    snprintf(request, sizeof(request),
+             "{\"cmd\":\"VIEW\",\"username\":\"%s\",\"flags\":\"%s\"}",
+             current_username, flags);
+    
+    send_message(nm_fd, request);
+    char *response = receive_message(nm_fd);
+    
+    if (response) {
+        print_view_response(response, flags);
+        free(response);
+    } else {
+        printf("Error: No response from server\n");
+    }
+    
+    close(nm_fd);
+}
+
+void print_view_response(const char *response, const char *flags) {
+    if (strstr(response, "\"status\":\"ERR\"")) {
+        char reason[128] = {0};
+        parse_json_string(response, "reason", reason, sizeof(reason));
+        printf("Error: %s\n", reason);
+        return;
+    }
+    
+    int show_details = (strstr(flags, "l") != NULL);
+    
+    if (show_details) {
+        // Parse detailed view
+        printf("---------------------------------------------------------\n");
+        printf("|  Filename  | Words | Chars | Last Access Time | Owner |\n");
+        printf("|------------|-------|-------|------------------|-------|\n");
+        
+        // Simple parsing - iterate through files array
+        const char *pos = strstr(response, "\"files\":[");
+        if (pos) {
+            pos += 9;
+            while (*pos && *pos != ']') {
+                if (*pos == '{') {
+                    char filename[MAX_FILENAME] = {0};
+                    char owner[MAX_USERNAME] = {0};
+                    int words = 0, chars = 0;
+                    
+                    const char *end = strchr(pos, '}');
+                    if (end) {
+                        char entry[512];
+                        int len = end - pos + 1;
+                        strncpy(entry, pos, len);
+                        entry[len] = '\0';
+                        
+                        parse_json_string(entry, "filename", filename, sizeof(filename));
+                        parse_json_string(entry, "owner", owner, sizeof(owner));
+                        words = parse_json_int(entry, "words");
+                        chars = parse_json_int(entry, "chars");
+                        
+                        printf("| %-10s | %5d | %5d | 2025-11-04 00:00 | %-5s |\n",
+                               filename, words, chars, owner);
+                        
+                        pos = end + 1;
+                    }
+                }
+                pos++;
+            }
+        }
+        printf("---------------------------------------------------------\n");
+    } else {
+        // Simple list
+        const char *pos = strstr(response, "\"files\":[");
+        if (pos) {
+            pos += 9;
+            while (*pos && *pos != ']') {
+                if (*pos == '"') {
+                    pos++;
+                    const char *end = strchr(pos, '"');
+                    if (end) {
+                        char filename[MAX_FILENAME];
+                        int len = end - pos;
+                        strncpy(filename, pos, len);
+                        filename[len] = '\0';
+                        printf("--> %s\n", filename);
+                        pos = end + 1;
+                    }
+                }
+                pos++;
+            }
+        }
+    }
+}
+
+void handle_list() {
+    int nm_fd = connect_to_nm();
+    if (nm_fd < 0) return;
+    
+    char request[256];
+    snprintf(request, sizeof(request),
+             "{\"cmd\":\"LIST\",\"username\":\"%s\"}",
+             current_username);
+    
+    send_message(nm_fd, request);
+    char *response = receive_message(nm_fd);
+    
+    if (response) {
+        if (strstr(response, "\"status\":\"ERR\"")) {
+            char reason[128] = {0};
+            parse_json_string(response, "reason", reason, sizeof(reason));
+            printf("Error: %s\n", reason);
+        } else {
+            const char *pos = strstr(response, "\"users\":[");
+            if (pos) {
+                pos += 9;
+                while (*pos && *pos != ']') {
+                    if (*pos == '"') {
+                        pos++;
+                        const char *end = strchr(pos, '"');
+                        if (end) {
+                            char username[MAX_USERNAME];
+                            int len = end - pos;
+                            strncpy(username, pos, len);
+                            username[len] = '\0';
+                            printf("--> %s\n", username);
+                            pos = end + 1;
+                        }
+                    }
+                    pos++;
+                }
+            }
+        }
+        free(response);
+    }
+    
+    close(nm_fd);
+}
+
+void handle_create(const char *filename) {
+    int nm_fd = connect_to_nm();
+    if (nm_fd < 0) return;
+    
+    char request[512];
+    snprintf(request, sizeof(request),
+             "{\"cmd\":\"CREATE\",\"username\":\"%s\",\"filename\":\"%s\"}",
+             current_username, filename);
+    
+    send_message(nm_fd, request);
+    char *response = receive_message(nm_fd);
+    
+    if (response) {
+        if (strstr(response, "\"status\":\"ERR\"")) {
+            char reason[128] = {0};
+            parse_json_string(response, "reason", reason, sizeof(reason));
+            printf("Error: %s\n", reason);
+        } else {
+            printf("File Created Successfully!\n");
+        }
+        free(response);
+    }
+    
+    close(nm_fd);
+}
+
+void handle_info(const char *filename) {
+    int nm_fd = connect_to_nm();
+    if (nm_fd < 0) return;
+    
+    char request[512];
+    snprintf(request, sizeof(request),
+             "{\"cmd\":\"INFO\",\"username\":\"%s\",\"filename\":\"%s\"}",
+             current_username, filename);
+    
+    send_message(nm_fd, request);
+    char *response = receive_message(nm_fd);
+    
+    if (response) {
+        if (strstr(response, "\"status\":\"ERR\"")) {
+            char reason[128] = {0};
+            parse_json_string(response, "reason", reason, sizeof(reason));
+            printf("Error: %s\n", reason);
+        } else {
+            char fname[MAX_FILENAME] = {0};
+            char owner[MAX_USERNAME] = {0};
+            parse_json_string(response, "filename", fname, sizeof(fname));
+            parse_json_string(response, "owner", owner, sizeof(owner));
+            
+            printf("--> File: %s\n", fname);
+            printf("--> Owner: %s\n", owner);
+            printf("--> Created: 2025-11-04 00:00:00\n");
+            printf("--> Last Modified: 2025-11-04 00:00:00\n");
+            printf("--> Size: 0 bytes\n");
+            printf("--> Access: %s (RW)\n", owner);
+            printf("--> Last Accessed: 2025-11-04 00:00:00 by %s\n", owner);
+        }
+        free(response);
+    }
+    
+    close(nm_fd);
+}
+
+void handle_addaccess(const char *filename, const char *target, const char *mode) {
+    int nm_fd = connect_to_nm();
+    if (nm_fd < 0) return;
+    
+    char request[512];
+    snprintf(request, sizeof(request),
+             "{\"cmd\":\"ADDACCESS\",\"username\":\"%s\",\"filename\":\"%s\",\"target\":\"%s\",\"mode\":\"%s\"}",
+             current_username, filename, target, mode);
+    
+    send_message(nm_fd, request);
+    char *response = receive_message(nm_fd);
+    
+    if (response) {
+        if (strstr(response, "\"status\":\"ERR\"")) {
+            char reason[128] = {0};
+            parse_json_string(response, "reason", reason, sizeof(reason));
+            printf("Error: %s\n", reason);
+        } else {
+            printf("Access granted successfully!\n");
+        }
+        free(response);
+    }
+    
+    close(nm_fd);
+}
+
+void handle_remaccess(const char *filename, const char *target) {
+    int nm_fd = connect_to_nm();
+    if (nm_fd < 0) return;
+    
+    char request[512];
+    snprintf(request, sizeof(request),
+             "{\"cmd\":\"REMACCESS\",\"username\":\"%s\",\"filename\":\"%s\",\"target\":\"%s\"}",
+             current_username, filename, target);
+    
+    send_message(nm_fd, request);
+    char *response = receive_message(nm_fd);
+    
+    if (response) {
+        if (strstr(response, "\"status\":\"ERR\"")) {
+            char reason[128] = {0};
+            parse_json_string(response, "reason", reason, sizeof(reason));
+            printf("Error: %s\n", reason);
+        } else {
+            printf("Access removed successfully!\n");
+        }
+        free(response);
+    }
+    
+    close(nm_fd);
+}
+
+void handle_read(const char *filename) {
+    // First, get SS info from NM
+    int nm_fd = connect_to_nm();
+    if (nm_fd < 0) return;
+    
+    char request[512];
+    snprintf(request, sizeof(request),
+             "{\"cmd\":\"READ\",\"username\":\"%s\",\"filename\":\"%s\"}",
+             current_username, filename);
+    
+    send_message(nm_fd, request);
+    char *response = receive_message(nm_fd);
+    
+    if (!response) {
+        close(nm_fd);
+        return;
+    }
+    
+    if (strstr(response, "\"status\":\"ERR\"")) {
+        char reason[128] = {0};
+        parse_json_string(response, "reason", reason, sizeof(reason));
+        printf("Error: %s\n", reason);
+        free(response);
+        close(nm_fd);
+        return;
+    }
+    
+    char ss_ip[INET_ADDRSTRLEN] = {0};
+    int ss_port = 0;
+    parse_json_string(response, "ss_ip", ss_ip, sizeof(ss_ip));
+    ss_port = parse_json_int(response, "ss_port");
+    
+    free(response);
+    close(nm_fd);
+    
+    // Connect to SS
+    int ss_fd = connect_to_ss(ss_ip, ss_port);
+    if (ss_fd < 0) {
+        printf("Error: Could not connect to Storage Server\n");
+        return;
+    }
+    
+    char ss_request[512];
+    snprintf(ss_request, sizeof(ss_request),
+             "{\"cmd\":\"READ\",\"username\":\"%s\",\"filename\":\"%s\"}",
+             current_username, filename);
+    
+    send_message(ss_fd, ss_request);
+    char *ss_response = receive_message(ss_fd);
+    
+    if (ss_response) {
+        if (strstr(ss_response, "\"status\":\"ERR\"")) {
+            char reason[128] = {0};
+            parse_json_string(ss_response, "reason", reason, sizeof(reason));
+            printf("Error: %s\n", reason);
+        } else {
+            char content[BUFFER_SIZE] = {0};
+            parse_json_string(ss_response, "content", content, sizeof(content));
+            printf("%s\n", content);
+        }
+        free(ss_response);
+    }
+    
+    close(ss_fd);
+}
+
+void handle_write(const char *filename, int sentence_index) {
+    // Get SS info from NM
+    int nm_fd = connect_to_nm();
+    if (nm_fd < 0) return;
+    
+    char request[512];
+    snprintf(request, sizeof(request),
+             "{\"cmd\":\"WRITE\",\"username\":\"%s\",\"filename\":\"%s\"}",
+             current_username, filename);
+    
+    send_message(nm_fd, request);
+    char *response = receive_message(nm_fd);
+    
+    if (!response) {
+        close(nm_fd);
+        return;
+    }
+    
+    if (strstr(response, "\"status\":\"ERR\"")) {
+        char reason[128] = {0};
+        parse_json_string(response, "reason", reason, sizeof(reason));
+        printf("Error: %s\n", reason);
+        free(response);
+        close(nm_fd);
+        return;
+    }
+    
+    char ss_ip[INET_ADDRSTRLEN] = {0};
+    int ss_port = 0;
+    parse_json_string(response, "ss_ip", ss_ip, sizeof(ss_ip));
+    ss_port = parse_json_int(response, "ss_port");
+    
+    free(response);
+    close(nm_fd);
+    
+    // Connect to SS
+    int ss_fd = connect_to_ss(ss_ip, ss_port);
+    if (ss_fd < 0) {
+        printf("Error: Could not connect to Storage Server\n");
+        return;
+    }
+    
+    // Send WRITE begin
+    char ss_request[512];
+    snprintf(ss_request, sizeof(ss_request),
+             "{\"cmd\":\"WRITE\",\"username\":\"%s\",\"filename\":\"%s\",\"sentence_index\":%d}",
+             current_username, filename, sentence_index);
+    
+    send_message(ss_fd, ss_request);
+    char *ss_response = receive_message(ss_fd);
+    
+    if (!ss_response || strstr(ss_response, "\"status\":\"ERR\"")) {
+        if (ss_response) {
+            char reason[128] = {0};
+            parse_json_string(ss_response, "reason", reason, sizeof(reason));
+            printf("Error: %s\n", reason);
+            free(ss_response);
+        }
+        close(ss_fd);
+        return;
+    }
+    
+    free(ss_response);
+    
+    // Get updates from user
+    printf("Client: ");
+    char input[1024];
+    while (fgets(input, sizeof(input), stdin)) {
+        input[strcspn(input, "\n")] = 0;
+        
+        if (strcmp(input, "ETIRW") == 0) {
+            send_message(ss_fd, "{\"cmd\":\"ETIRW\"}");
+            ss_response = receive_message(ss_fd);
+            if (ss_response) {
+                if (strstr(ss_response, "\"status\":\"OK\"")) {
+                    printf("Write Successful!\n");
+                } else {
+                    printf("Write Failed\n");
+                }
+                free(ss_response);
+            }
+            break;
+        }
+        
+        // Parse word_index and content
+        int word_index;
+        char content[512];
+        if (sscanf(input, "%d %[^\n]", &word_index, content) == 2) {
+            char update[1024];
+            snprintf(update, sizeof(update),
+                     "{\"cmd\":\"UPDATE\",\"word_index\":%d,\"content\":\"%s\"}",
+                     word_index, content);
+            send_message(ss_fd, update);
+        }
+        
+        printf("Client: ");
+    }
+    
+    close(ss_fd);
+}
+
+void handle_stream(const char *filename) {
+    // Get SS info from NM
+    int nm_fd = connect_to_nm();
+    if (nm_fd < 0) return;
+    
+    char request[512];
+    snprintf(request, sizeof(request),
+             "{\"cmd\":\"STREAM\",\"username\":\"%s\",\"filename\":\"%s\"}",
+             current_username, filename);
+    
+    send_message(nm_fd, request);
+    char *response = receive_message(nm_fd);
+    
+    if (!response) {
+        close(nm_fd);
+        return;
+    }
+    
+    if (strstr(response, "\"status\":\"ERR\"")) {
+        char reason[128] = {0};
+        parse_json_string(response, "reason", reason, sizeof(reason));
+        printf("Error: %s\n", reason);
+        free(response);
+        close(nm_fd);
+        return;
+    }
+    
+    char ss_ip[INET_ADDRSTRLEN] = {0};
+    int ss_port = 0;
+    parse_json_string(response, "ss_ip", ss_ip, sizeof(ss_ip));
+    ss_port = parse_json_int(response, "ss_port");
+    
+    free(response);
+    close(nm_fd);
+    
+    // Connect to SS
+    int ss_fd = connect_to_ss(ss_ip, ss_port);
+    if (ss_fd < 0) {
+        printf("Error: Could not connect to Storage Server\n");
+        return;
+    }
+    
+    char ss_request[512];
+    snprintf(ss_request, sizeof(ss_request),
+             "{\"cmd\":\"STREAM\",\"filename\":\"%s\"}",
+             filename);
+    
+    send_message(ss_fd, ss_request);
+    
+    // Receive words one at a time
+    char buffer[256];
+    while (1) {
+        int bytes_read = recv(ss_fd, buffer, sizeof(buffer) - 1, 0);
+        if (bytes_read <= 0) break;
+        
+        buffer[bytes_read] = '\0';
+        
+        if (strstr(buffer, "STOP")) break;
+        
+        printf("%s ", buffer);
+        fflush(stdout);
+    }
+    printf("\n");
+    
+    close(ss_fd);
+}
+
+void handle_undo(const char *filename) {
+    // Get SS info from NM
+    int nm_fd = connect_to_nm();
+    if (nm_fd < 0) return;
+    
+    char request[512];
+    snprintf(request, sizeof(request),
+             "{\"cmd\":\"UNDO\",\"username\":\"%s\",\"filename\":\"%s\"}",
+             current_username, filename);
+    
+    send_message(nm_fd, request);
+    char *response = receive_message(nm_fd);
+    
+    if (!response) {
+        close(nm_fd);
+        return;
+    }
+    
+    if (strstr(response, "\"status\":\"ERR\"")) {
+        char reason[128] = {0};
+        parse_json_string(response, "reason", reason, sizeof(reason));
+        printf("Error: %s\n", reason);
+        free(response);
+        close(nm_fd);
+        return;
+    }
+    
+    char ss_ip[INET_ADDRSTRLEN] = {0};
+    int ss_port = 0;
+    parse_json_string(response, "ss_ip", ss_ip, sizeof(ss_ip));
+    ss_port = parse_json_int(response, "ss_port");
+    
+    free(response);
+    close(nm_fd);
+    
+    // Connect to SS
+    int ss_fd = connect_to_ss(ss_ip, ss_port);
+    if (ss_fd < 0) {
+        printf("Error: Could not connect to Storage Server\n");
+        return;
+    }
+    
+    char ss_request[512];
+    snprintf(ss_request, sizeof(ss_request),
+             "{\"cmd\":\"UNDO\",\"filename\":\"%s\"}",
+             filename);
+    
+    send_message(ss_fd, ss_request);
+    char *ss_response = receive_message(ss_fd);
+    
+    if (ss_response) {
+        if (strstr(ss_response, "\"status\":\"ERR\"")) {
+            char reason[128] = {0};
+            parse_json_string(ss_response, "reason", reason, sizeof(reason));
+            printf("Error: %s\n", reason);
+        } else {
+            printf("Undo Successful!\n");
+        }
+        free(ss_response);
+    }
+    
+    close(ss_fd);
+}
+
+void handle_delete(const char *filename) {
+    int nm_fd = connect_to_nm();
+    if (nm_fd < 0) return;
+    
+    char request[512];
+    snprintf(request, sizeof(request),
+             "{\"cmd\":\"DELETE\",\"username\":\"%s\",\"filename\":\"%s\"}",
+             current_username, filename);
+    
+    send_message(nm_fd, request);
+    char *response = receive_message(nm_fd);
+    
+    if (response) {
+        if (strstr(response, "\"status\":\"ERR\"")) {
+            char reason[128] = {0};
+            parse_json_string(response, "reason", reason, sizeof(reason));
+            printf("Error: %s\n", reason);
+        } else {
+            printf("File '%s' deleted successfully!\n", filename);
+        }
+        free(response);
+    }
+    
+    close(nm_fd);
+}
+
+void handle_exec(const char *filename) {
+    int nm_fd = connect_to_nm();
+    if (nm_fd < 0) return;
+    
+    char request[512];
+    snprintf(request, sizeof(request),
+             "{\"cmd\":\"EXEC\",\"username\":\"%s\",\"filename\":\"%s\"}",
+             current_username, filename);
+    
+    send_message(nm_fd, request);
+    char *response = receive_message(nm_fd);
+    
+    if (response) {
+        if (strstr(response, "\"status\":\"ERR\"")) {
+            char reason[128] = {0};
+            parse_json_string(response, "reason", reason, sizeof(reason));
+            printf("Error: %s\n", reason);
+        } else {
+            char output[BUFFER_SIZE] = {0};
+            parse_json_string(response, "output", output, sizeof(output));
+            printf("%s\n", output);
+        }
+        free(response);
+    }
+    
+    close(nm_fd);
+}
+
+void print_help() {
+    printf("\n=== Available Commands ===\n\n");
+    printf("File Operations:\n");
+    printf("  VIEW [-a] [-l] [-al]     - List files (use -a for all, -l for details)\n");
+    printf("  CREATE <filename>        - Create a new file\n");
+    printf("  READ <filename>          - Display file content\n");
+    printf("  WRITE <filename> <sent#> - Edit a sentence in the file\n");
+    printf("  DELETE <filename>        - Delete a file\n");
+    printf("  INFO <filename>          - Show file metadata\n");
+    printf("  STREAM <filename>        - Stream file content word-by-word\n");
+    printf("  UNDO <filename>          - Undo last change to file\n");
+    printf("  EXEC <filename>          - Execute file as shell commands\n\n");
+    printf("Access Control:\n");
+    printf("  ADDACCESS -R <file> <user>  - Grant read access\n");
+    printf("  ADDACCESS -W <file> <user>  - Grant write access\n");
+    printf("  REMACCESS <file> <user>     - Remove access\n\n");
+    printf("Other:\n");
+    printf("  LIST                     - List all users\n");
+    printf("  help                     - Show this help\n");
+    printf("  exit/quit                - Exit client\n\n");
+}

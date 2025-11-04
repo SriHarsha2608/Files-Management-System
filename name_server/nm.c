@@ -1,0 +1,1032 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <pthread.h>
+#include <time.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+
+#define NM_PORT 9000
+#define MAX_CLIENTS 100
+#define MAX_STORAGE_SERVERS 10
+#define MAX_FILES 1000
+#define MAX_USERS 100
+#define BUFFER_SIZE 8192
+#define MAX_FILENAME 256
+#define MAX_USERNAME 64
+#define CACHE_SIZE 50
+
+// LRU Cache structures
+typedef struct CacheNode {
+    char filename[MAX_FILENAME];
+    FileMetadata *file;
+    struct CacheNode *prev;
+    struct CacheNode *next;
+    time_t last_access;
+} CacheNode;
+
+typedef struct {
+    CacheNode *head;
+    CacheNode *tail;
+    int size;
+    pthread_mutex_t mutex;
+} LRUCache;
+
+// Structure definitions
+typedef struct {
+    char username[MAX_USERNAME];
+    int socket_fd;
+    char ip[INET_ADDRSTRLEN];
+    int active;
+    time_t connected_at;
+} Client;
+
+typedef struct {
+    char ip[INET_ADDRSTRLEN];
+    int nm_port;
+    int client_port;
+    int socket_fd;
+    int active;
+    char **files;
+    int file_count;
+    time_t connected_at;
+} StorageServer;
+
+typedef struct AccessEntry {
+    char username[MAX_USERNAME];
+    char mode[3]; // "R", "W", "RW"
+    struct AccessEntry *next;
+} AccessEntry;
+
+typedef struct {
+    char filename[MAX_FILENAME];
+    char owner[MAX_USERNAME];
+    char ss_ip[INET_ADDRSTRLEN];
+    int ss_port;
+    AccessEntry *access_list;
+    int active;
+    time_t created_at;
+    time_t last_modified;
+    time_t last_accessed;
+    char last_accessed_by[MAX_USERNAME];
+} FileMetadata;
+
+typedef struct HashNode {
+    char key[MAX_FILENAME];
+    FileMetadata *file;
+    struct HashNode *next;
+} HashNode;
+
+// Global state
+Client clients[MAX_CLIENTS];
+StorageServer storage_servers[MAX_STORAGE_SERVERS];
+HashNode *file_hash_table[MAX_FILES];
+LRUCache file_cache;
+int client_count = 0;
+int ss_count = 0;
+pthread_mutex_t clients_mutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t ss_mutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t files_mutex = PTHREAD_MUTEX_INITIALIZER;
+FILE *log_file = NULL;
+pthread_mutex_t log_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+// Function declarations
+void init_name_server();
+void *handle_connection(void *arg);
+void log_message(const char *level, const char *message, const char *ip, int port, const char *username);
+unsigned int hash_function(const char *str);
+void init_cache();
+void cache_put(const char *filename, FileMetadata *file);
+FileMetadata *cache_get(const char *filename);
+void cache_remove(const char *filename);
+void move_to_front(CacheNode *node);
+FileMetadata *lookup_file(const char *filename);
+void insert_file(FileMetadata *file);
+int check_access(FileMetadata *file, const char *username, const char *required_mode);
+void handle_register_client(int client_fd, const char *request, const char *client_ip);
+void handle_view(int client_fd, const char *request, const char *username);
+void handle_list(int client_fd, const char *username);
+void handle_create(int client_fd, const char *request, const char *username);
+void handle_info(int client_fd, const char *request, const char *username);
+void handle_addaccess(int client_fd, const char *request, const char *username);
+void handle_remaccess(int client_fd, const char *request, const char *username);
+void handle_file_operation(int client_fd, const char *request, const char *username);
+void handle_delete(int client_fd, const char *request, const char *username);
+void send_response(int fd, const char *response);
+char *read_request(int fd);
+void parse_json_string(const char *json, const char *key, char *value, int max_len);
+int parse_json_int(const char *json, const char *key);
+void save_metadata();
+void load_metadata();
+void handle_register_ss(int ss_fd, const char *request, const char *ss_ip);
+void handle_exec(int client_fd, const char *request, const char *username);
+
+int main() {
+    init_name_server();
+    
+    int server_fd, new_socket;
+    struct sockaddr_in address;
+    int addrlen = sizeof(address);
+    
+    // Create socket
+    if ((server_fd = socket(AF_INET, SOCK_STREAM, 0)) == 0) {
+        perror("Socket failed");
+        exit(EXIT_FAILURE);
+    }
+    
+    // Set socket options
+    int opt = 1;
+    if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt))) {
+        perror("setsockopt failed");
+        exit(EXIT_FAILURE);
+    }
+    
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = INADDR_ANY;
+    address.sin_port = htons(NM_PORT);
+    
+    // Bind
+    if (bind(server_fd, (struct sockaddr *)&address, sizeof(address)) < 0) {
+        perror("Bind failed");
+        exit(EXIT_FAILURE);
+    }
+    
+    // Listen
+    if (listen(server_fd, 10) < 0) {
+        perror("Listen failed");
+        exit(EXIT_FAILURE);
+    }
+    
+    printf("Name Server started on port %d\n", NM_PORT);
+    log_message("INFO", "Name Server started", "127.0.0.1", NM_PORT, "system");
+    
+    // Accept connections
+    while (1) {
+        if ((new_socket = accept(server_fd, (struct sockaddr *)&address, (socklen_t*)&addrlen)) < 0) {
+            perror("Accept failed");
+            continue;
+        }
+        
+        char client_ip[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &address.sin_addr, client_ip, INET_ADDRSTRLEN);
+        
+        printf("New connection from %s:%d\n", client_ip, ntohs(address.sin_port));
+        
+        // Create thread to handle connection
+        pthread_t thread_id;
+        int *pclient = malloc(sizeof(int));
+        *pclient = new_socket;
+        
+        if (pthread_create(&thread_id, NULL, handle_connection, pclient) != 0) {
+            perror("Thread creation failed");
+            free(pclient);
+        }
+        pthread_detach(thread_id);
+    }
+    
+    return 0;
+}
+
+void init_name_server() {
+    // Create logs directory if it doesn't exist
+    mkdir("logs", 0755);
+    
+    // Open log file
+    char log_filename[256];
+    time_t now = time(NULL);
+    struct tm *t = localtime(&now);
+    snprintf(log_filename, sizeof(log_filename), "logs/nm_%04d%02d%02d_%02d%02d%02d.log",
+             t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
+             t->tm_hour, t->tm_min, t->tm_sec);
+    
+    log_file = fopen(log_filename, "w");
+    if (!log_file) {
+        perror("Failed to open log file");
+        exit(EXIT_FAILURE);
+    }
+    
+    // Initialize hash table
+    memset(file_hash_table, 0, sizeof(file_hash_table));
+    
+    // Initialize LRU cache
+    init_cache();
+    
+    // Initialize clients and storage servers
+    memset(clients, 0, sizeof(clients));
+    memset(storage_servers, 0, sizeof(storage_servers));
+    
+    // Load metadata
+    load_metadata();
+    
+    printf("Name Server initialized with LRU cache (size: %d)\n", CACHE_SIZE);
+}
+
+void log_message(const char *level, const char *message, const char *ip, int port, const char *username) {
+    pthread_mutex_lock(&log_mutex);
+    
+    time_t now = time(NULL);
+    char timestamp[64];
+    strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", localtime(&now));
+    
+    fprintf(log_file, "[%s] [%s] IP=%s PORT=%d USER=%s MSG=%s\n",
+            timestamp, level, ip, port, username, message);
+    fflush(log_file);
+    
+    // Also print to console for important messages
+    if (strcmp(level, "ERROR") == 0 || strcmp(level, "INFO") == 0) {
+        printf("[%s] [%s] %s\n", timestamp, level, message);
+    }
+    
+    pthread_mutex_unlock(&log_mutex);
+}
+
+unsigned int hash_function(const char *str) {
+    unsigned int hash = 5381;
+    int c;
+    while ((c = *str++))
+        hash = ((hash << 5) + hash) + c;
+    return hash % MAX_FILES;
+}
+
+// LRU Cache implementation
+void init_cache() {
+    file_cache.head = NULL;
+    file_cache.tail = NULL;
+    file_cache.size = 0;
+    pthread_mutex_init(&file_cache.mutex, NULL);
+}
+
+void move_to_front(CacheNode *node) {
+    if (node == file_cache.head) return;
+    
+    // Remove from current position
+    if (node->prev) node->prev->next = node->next;
+    if (node->next) node->next->prev = node->prev;
+    if (node == file_cache.tail) file_cache.tail = node->prev;
+    
+    // Move to front
+    node->prev = NULL;
+    node->next = file_cache.head;
+    if (file_cache.head) file_cache.head->prev = node;
+    file_cache.head = node;
+    if (!file_cache.tail) file_cache.tail = node;
+}
+
+FileMetadata *cache_get(const char *filename) {
+    pthread_mutex_lock(&file_cache.mutex);
+    
+    CacheNode *current = file_cache.head;
+    while (current) {
+        if (strcmp(current->filename, filename) == 0) {
+            current->last_access = time(NULL);
+            move_to_front(current);
+            pthread_mutex_unlock(&file_cache.mutex);
+            return current->file;
+        }
+        current = current->next;
+    }
+    
+    pthread_mutex_unlock(&file_cache.mutex);
+    return NULL;
+}
+
+void cache_put(const char *filename, FileMetadata *file) {
+    pthread_mutex_lock(&file_cache.mutex);
+    
+    // Check if already in cache
+    CacheNode *current = file_cache.head;
+    while (current) {
+        if (strcmp(current->filename, filename) == 0) {
+            current->file = file;
+            current->last_access = time(NULL);
+            move_to_front(current);
+            pthread_mutex_unlock(&file_cache.mutex);
+            return;
+        }
+        current = current->next;
+    }
+    
+    // Create new node
+    CacheNode *new_node = (CacheNode *)malloc(sizeof(CacheNode));
+    strcpy(new_node->filename, filename);
+    new_node->file = file;
+    new_node->last_access = time(NULL);
+    new_node->prev = NULL;
+    new_node->next = file_cache.head;
+    
+    if (file_cache.head) {
+        file_cache.head->prev = new_node;
+    }
+    file_cache.head = new_node;
+    
+    if (!file_cache.tail) {
+        file_cache.tail = new_node;
+    }
+    
+    file_cache.size++;
+    
+    // Evict LRU if cache is full
+    if (file_cache.size > CACHE_SIZE) {
+        CacheNode *lru = file_cache.tail;
+        if (lru->prev) {
+            lru->prev->next = NULL;
+        }
+        file_cache.tail = lru->prev;
+        
+        char log_msg[256];
+        snprintf(log_msg, sizeof(log_msg), "Cache evicted (LRU): %s", lru->filename);
+        log_message("INFO", log_msg, "0.0.0.0", 0, "cache");
+        
+        free(lru);
+        file_cache.size--;
+    }
+    
+    pthread_mutex_unlock(&file_cache.mutex);
+}
+
+void cache_remove(const char *filename) {
+    pthread_mutex_lock(&file_cache.mutex);
+    
+    CacheNode *current = file_cache.head;
+    while (current) {
+        if (strcmp(current->filename, filename) == 0) {
+            if (current->prev) current->prev->next = current->next;
+            if (current->next) current->next->prev = current->prev;
+            if (current == file_cache.head) file_cache.head = current->next;
+            if (current == file_cache.tail) file_cache.tail = current->prev;
+            
+            free(current);
+            file_cache.size--;
+            break;
+        }
+        current = current->next;
+    }
+    
+    pthread_mutex_unlock(&file_cache.mutex);
+}
+
+FileMetadata *lookup_file(const char *filename) {
+    // First check cache
+    FileMetadata *cached = cache_get(filename);
+    if (cached && cached->active) {
+        return cached;
+    }
+    
+    // Cache miss - lookup in hash table
+    unsigned int index = hash_function(filename);
+    HashNode *node = file_hash_table[index];
+    
+    while (node) {
+        if (strcmp(node->key, filename) == 0 && node->file->active) {
+            // Add to cache
+            cache_put(filename, node->file);
+            return node->file;
+        }
+        node = node->next;
+    }
+    return NULL;
+}
+
+void insert_file(FileMetadata *file) {
+    unsigned int index = hash_function(file->filename);
+    
+    HashNode *new_node = (HashNode *)malloc(sizeof(HashNode));
+    strcpy(new_node->key, file->filename);
+    new_node->file = file;
+    new_node->next = file_hash_table[index];
+    file_hash_table[index] = new_node;
+    
+    // Add to cache
+    cache_put(file->filename, file);
+}
+
+int check_access(FileMetadata *file, const char *username, const char *required_mode) {
+    // Owner has full access
+    if (strcmp(file->owner, username) == 0) {
+        return 1;
+    }
+    
+    // Check access list
+    AccessEntry *entry = file->access_list;
+    while (entry) {
+        if (strcmp(entry->username, username) == 0) {
+            if (strcmp(required_mode, "R") == 0) {
+                return (strstr(entry->mode, "R") != NULL || strstr(entry->mode, "W") != NULL);
+            } else if (strcmp(required_mode, "W") == 0) {
+                return (strstr(entry->mode, "W") != NULL);
+            }
+        }
+        entry = entry->next;
+    }
+    return 0;
+}
+
+void *handle_connection(void *arg) {
+    int socket_fd = *(int*)arg;
+    free(arg);
+    
+    struct sockaddr_in addr;
+    socklen_t addr_len = sizeof(addr);
+    getpeername(socket_fd, (struct sockaddr*)&addr, &addr_len);
+    char client_ip[INET_ADDRSTRLEN];
+    inet_ntop(AF_INET, &addr.sin_addr, client_ip, INET_ADDRSTRLEN);
+    
+    char *request = read_request(socket_fd);
+    if (!request) {
+        close(socket_fd);
+        return NULL;
+    }
+    
+    // Parse command
+    char cmd[64] = {0};
+    parse_json_string(request, "cmd", cmd, sizeof(cmd));
+    
+    log_message("INFO", "Received command", client_ip, ntohs(addr.sin_port), cmd);
+    
+    if (strcmp(cmd, "register_client") == 0) {
+        handle_register_client(socket_fd, request, client_ip);
+    } else if (strcmp(cmd, "register_ss") == 0) {
+        handle_register_ss(socket_fd, request, client_ip);
+    } else {
+        char username[MAX_USERNAME] = {0};
+        parse_json_string(request, "username", username, sizeof(username));
+        
+        if (strcmp(cmd, "VIEW") == 0) {
+            handle_view(socket_fd, request, username);
+        } else if (strcmp(cmd, "LIST") == 0) {
+            handle_list(socket_fd, username);
+        } else if (strcmp(cmd, "CREATE") == 0) {
+            handle_create(socket_fd, request, username);
+        } else if (strcmp(cmd, "INFO") == 0) {
+            handle_info(socket_fd, request, username);
+        } else if (strcmp(cmd, "ADDACCESS") == 0) {
+            handle_addaccess(socket_fd, request, username);
+        } else if (strcmp(cmd, "REMACCESS") == 0) {
+            handle_remaccess(socket_fd, request, username);
+        } else if (strcmp(cmd, "DELETE") == 0) {
+            handle_delete(socket_fd, request, username);
+        } else if (strcmp(cmd, "READ") == 0 || strcmp(cmd, "WRITE") == 0 || 
+                   strcmp(cmd, "STREAM") == 0 || strcmp(cmd, "UNDO") == 0) {
+            handle_file_operation(socket_fd, request, username);
+        } else if (strcmp(cmd, "EXEC") == 0) {
+            handle_exec(socket_fd, request, username);
+        } else {
+            send_response(socket_fd, "{\"status\":\"ERR\",\"reason\":\"UNKNOWN_COMMAND\"}");
+        }
+    }
+    
+    free(request);
+    close(socket_fd);
+    return NULL;
+}
+
+void handle_register_client(int client_fd, const char *request, const char *client_ip) {
+    char username[MAX_USERNAME] = {0};
+    parse_json_string(request, "username", username, sizeof(username));
+    
+    pthread_mutex_lock(&clients_mutex);
+    
+    if (client_count < MAX_CLIENTS) {
+        strcpy(clients[client_count].username, username);
+        clients[client_count].socket_fd = client_fd;
+        strcpy(clients[client_count].ip, client_ip);
+        clients[client_count].active = 1;
+        clients[client_count].connected_at = time(NULL);
+        client_count++;
+        
+        char log_msg[256];
+        snprintf(log_msg, sizeof(log_msg), "Client registered: %s", username);
+        log_message("INFO", log_msg, client_ip, 0, username);
+        
+        send_response(client_fd, "{\"status\":\"OK\",\"msg\":\"Registered successfully\"}");
+    } else {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"MAX_CLIENTS_REACHED\"}");
+    }
+    
+    pthread_mutex_unlock(&clients_mutex);
+}
+
+void handle_register_ss(int ss_fd, const char *request, const char *ss_ip) {
+    char ip[INET_ADDRSTRLEN] = {0};
+    parse_json_string(request, "ip", ip, sizeof(ip));
+    int nm_port = parse_json_int(request, "nm_port");
+    int client_port = parse_json_int(request, "client_port");
+    
+    pthread_mutex_lock(&ss_mutex);
+    
+    if (ss_count < MAX_STORAGE_SERVERS) {
+        strcpy(storage_servers[ss_count].ip, ip);
+        storage_servers[ss_count].nm_port = nm_port;
+        storage_servers[ss_count].client_port = client_port;
+        storage_servers[ss_count].socket_fd = ss_fd;
+        storage_servers[ss_count].active = 1;
+        storage_servers[ss_count].connected_at = time(NULL);
+        
+        // Parse files list
+        // TODO: Parse JSON array of files
+        
+        ss_count++;
+        
+        char log_msg[256];
+        snprintf(log_msg, sizeof(log_msg), "Storage Server registered: %s:%d", ip, client_port);
+        log_message("INFO", log_msg, ip, client_port, "SS");
+        
+        send_response(ss_fd, "{\"status\":\"OK\",\"msg\":\"SS Registered successfully\"}");
+    } else {
+        send_response(ss_fd, "{\"status\":\"ERR\",\"reason\":\"MAX_SS_REACHED\"}");
+    }
+    
+    pthread_mutex_unlock(&ss_mutex);
+}
+
+void handle_view(int client_fd, const char *request, const char *username) {
+    char flags[16] = {0};
+    parse_json_string(request, "flags", flags, sizeof(flags));
+    
+    int show_all = (strstr(flags, "a") != NULL);
+    int show_details = (strstr(flags, "l") != NULL);
+    
+    char response[BUFFER_SIZE] = {0};
+    
+    if (show_details) {
+        strcpy(response, "{\"status\":\"OK\",\"files\":[");
+    } else {
+        strcpy(response, "{\"status\":\"OK\",\"files\":[");
+    }
+    
+    pthread_mutex_lock(&files_mutex);
+    
+    int first = 1;
+    for (int i = 0; i < MAX_FILES; i++) {
+        HashNode *node = file_hash_table[i];
+        while (node) {
+            FileMetadata *file = node->file;
+            if (file->active) {
+                int has_access = show_all || check_access(file, username, "R");
+                
+                if (has_access) {
+                    if (!first) strcat(response, ",");
+                    first = 0;
+                    
+                    if (show_details) {
+                        char entry[512];
+                        snprintf(entry, sizeof(entry),
+                                "{\"filename\":\"%s\",\"owner\":\"%s\",\"words\":0,\"chars\":0}",
+                                file->filename, file->owner);
+                        strcat(response, entry);
+                    } else {
+                        char entry[300];
+                        snprintf(entry, sizeof(entry), "\"%s\"", file->filename);
+                        strcat(response, entry);
+                    }
+                }
+            }
+            node = node->next;
+        }
+    }
+    
+    strcat(response, "]}");
+    
+    pthread_mutex_unlock(&files_mutex);
+    
+    log_message("INFO", "VIEW command executed", "0.0.0.0", 0, username);
+    send_response(client_fd, response);
+}
+
+void handle_list(int client_fd, const char *username) {
+    char response[BUFFER_SIZE] = "{\"status\":\"OK\",\"users\":[";
+    
+    pthread_mutex_lock(&clients_mutex);
+    
+    int first = 1;
+    for (int i = 0; i < client_count; i++) {
+        if (clients[i].active) {
+            if (!first) strcat(response, ",");
+            first = 0;
+            
+            char entry[128];
+            snprintf(entry, sizeof(entry), "\"%s\"", clients[i].username);
+            strcat(response, entry);
+        }
+    }
+    
+    strcat(response, "]}");
+    
+    pthread_mutex_unlock(&clients_mutex);
+    
+    log_message("INFO", "LIST command executed", "0.0.0.0", 0, username);
+    send_response(client_fd, response);
+}
+
+void handle_create(int client_fd, const char *request, const char *username) {
+    char filename[MAX_FILENAME] = {0};
+    parse_json_string(request, "filename", filename, sizeof(filename));
+    
+    pthread_mutex_lock(&files_mutex);
+    
+    // Check if file already exists
+    if (lookup_file(filename)) {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"ALREADY_EXISTS\"}");
+        pthread_mutex_unlock(&files_mutex);
+        return;
+    }
+    
+    // Find an active storage server (simple round-robin)
+    pthread_mutex_lock(&ss_mutex);
+    if (ss_count == 0) {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"NO_SS_AVAILABLE\"}");
+        pthread_mutex_unlock(&ss_mutex);
+        pthread_mutex_unlock(&files_mutex);
+        return;
+    }
+    
+    StorageServer *ss = &storage_servers[0]; // Simple: use first SS
+    pthread_mutex_unlock(&ss_mutex);
+    
+    // Create file metadata
+    FileMetadata *file = (FileMetadata *)malloc(sizeof(FileMetadata));
+    strcpy(file->filename, filename);
+    strcpy(file->owner, username);
+    strcpy(file->ss_ip, ss->ip);
+    file->ss_port = ss->client_port;
+    file->access_list = NULL;
+    file->active = 1;
+    file->created_at = time(NULL);
+    file->last_modified = time(NULL);
+    file->last_accessed = time(NULL);
+    strcpy(file->last_accessed_by, username);
+    
+    insert_file(file);
+    
+    pthread_mutex_unlock(&files_mutex);
+    
+    // Forward CREATE to SS
+    // TODO: Actually forward to SS
+    
+    char response[256];
+    snprintf(response, sizeof(response),
+            "{\"status\":\"OK\",\"ss_ip\":\"%s\",\"ss_port\":%d}",
+            ss->ip, ss->client_port);
+    
+    char log_msg[256];
+    snprintf(log_msg, sizeof(log_msg), "File created: %s by %s", filename, username);
+    log_message("INFO", log_msg, "0.0.0.0", 0, username);
+    
+    save_metadata();
+    send_response(client_fd, response);
+}
+
+void handle_info(int client_fd, const char *request, const char *username) {
+    char filename[MAX_FILENAME] = {0};
+    parse_json_string(request, "filename", filename, sizeof(filename));
+    
+    pthread_mutex_lock(&files_mutex);
+    
+    FileMetadata *file = lookup_file(filename);
+    if (!file) {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"FILE_NOT_FOUND\"}");
+        pthread_mutex_unlock(&files_mutex);
+        return;
+    }
+    
+    // Build access list JSON
+    char access_json[1024] = "{";
+    char temp[256];
+    
+    // Owner always has RW
+    snprintf(temp, sizeof(temp), "\"%s\":\"RW\"", file->owner);
+    strcat(access_json, temp);
+    
+    AccessEntry *entry = file->access_list;
+    while (entry) {
+        snprintf(temp, sizeof(temp), ",\"%s\":\"%s\"", entry->username, entry->mode);
+        strcat(access_json, temp);
+        entry = entry->next;
+    }
+    strcat(access_json, "}");
+    
+    char response[BUFFER_SIZE];
+    snprintf(response, sizeof(response),
+            "{\"status\":\"OK\",\"filename\":\"%s\",\"owner\":\"%s\",\"access\":%s,\"ss_ip\":\"%s\",\"ss_port\":%d}",
+            file->filename, file->owner, access_json, file->ss_ip, file->ss_port);
+    
+    pthread_mutex_unlock(&files_mutex);
+    
+    log_message("INFO", "INFO command executed", "0.0.0.0", 0, username);
+    send_response(client_fd, response);
+}
+
+void handle_addaccess(int client_fd, const char *request, const char *username) {
+    char filename[MAX_FILENAME] = {0};
+    char target[MAX_USERNAME] = {0};
+    char mode[3] = {0};
+    
+    parse_json_string(request, "filename", filename, sizeof(filename));
+    parse_json_string(request, "target", target, sizeof(target));
+    parse_json_string(request, "mode", mode, sizeof(mode));
+    
+    pthread_mutex_lock(&files_mutex);
+    
+    FileMetadata *file = lookup_file(filename);
+    if (!file) {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"FILE_NOT_FOUND\"}");
+        pthread_mutex_unlock(&files_mutex);
+        return;
+    }
+    
+    // Check if requester is owner
+    if (strcmp(file->owner, username) != 0) {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"UNAUTHORIZED\"}");
+        pthread_mutex_unlock(&files_mutex);
+        return;
+    }
+    
+    // Check if access entry already exists
+    AccessEntry *entry = file->access_list;
+    while (entry) {
+        if (strcmp(entry->username, target) == 0) {
+            strcpy(entry->mode, mode);
+            send_response(client_fd, "{\"status\":\"OK\",\"msg\":\"Access updated\"}");
+            pthread_mutex_unlock(&files_mutex);
+            save_metadata();
+            return;
+        }
+        entry = entry->next;
+    }
+    
+    // Add new access entry
+    AccessEntry *new_entry = (AccessEntry *)malloc(sizeof(AccessEntry));
+    strcpy(new_entry->username, target);
+    strcpy(new_entry->mode, mode);
+    new_entry->next = file->access_list;
+    file->access_list = new_entry;
+    
+    pthread_mutex_unlock(&files_mutex);
+    
+    char log_msg[256];
+    snprintf(log_msg, sizeof(log_msg), "Access added: %s to %s for %s", mode, target, filename);
+    log_message("INFO", log_msg, "0.0.0.0", 0, username);
+    
+    save_metadata();
+    send_response(client_fd, "{\"status\":\"OK\",\"msg\":\"Access granted\"}");
+}
+
+void handle_remaccess(int client_fd, const char *request, const char *username) {
+    char filename[MAX_FILENAME] = {0};
+    char target[MAX_USERNAME] = {0};
+    
+    parse_json_string(request, "filename", filename, sizeof(filename));
+    parse_json_string(request, "target", target, sizeof(target));
+    
+    pthread_mutex_lock(&files_mutex);
+    
+    FileMetadata *file = lookup_file(filename);
+    if (!file) {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"FILE_NOT_FOUND\"}");
+        pthread_mutex_unlock(&files_mutex);
+        return;
+    }
+    
+    // Check if requester is owner
+    if (strcmp(file->owner, username) != 0) {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"UNAUTHORIZED\"}");
+        pthread_mutex_unlock(&files_mutex);
+        return;
+    }
+    
+    // Remove access entry
+    AccessEntry **indirect = &file->access_list;
+    while (*indirect) {
+        if (strcmp((*indirect)->username, target) == 0) {
+            AccessEntry *to_free = *indirect;
+            *indirect = (*indirect)->next;
+            free(to_free);
+            send_response(client_fd, "{\"status\":\"OK\",\"msg\":\"Access removed\"}");
+            pthread_mutex_unlock(&files_mutex);
+            save_metadata();
+            return;
+        }
+        indirect = &(*indirect)->next;
+    }
+    
+    send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"ACCESS_NOT_FOUND\"}");
+    pthread_mutex_unlock(&files_mutex);
+}
+
+void handle_file_operation(int client_fd, const char *request, const char *username) {
+    char cmd[64] = {0};
+    char filename[MAX_FILENAME] = {0};
+    
+    parse_json_string(request, "cmd", cmd, sizeof(cmd));
+    parse_json_string(request, "filename", filename, sizeof(filename));
+    
+    pthread_mutex_lock(&files_mutex);
+    
+    FileMetadata *file = lookup_file(filename);
+    if (!file) {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"FILE_NOT_FOUND\"}");
+        pthread_mutex_unlock(&files_mutex);
+        return;
+    }
+    
+    // Check access
+    const char *required_mode = (strcmp(cmd, "READ") == 0 || strcmp(cmd, "STREAM") == 0) ? "R" : "W";
+    if (!check_access(file, username, required_mode)) {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"UNAUTHORIZED\"}");
+        pthread_mutex_unlock(&files_mutex);
+        return;
+    }
+    
+    // Return SS information
+    char response[256];
+    snprintf(response, sizeof(response),
+            "{\"status\":\"OK\",\"ss_ip\":\"%s\",\"ss_port\":%d}",
+            file->ss_ip, file->ss_port);
+    
+    pthread_mutex_unlock(&files_mutex);
+    
+    char log_msg[256];
+    snprintf(log_msg, sizeof(log_msg), "%s operation: %s by %s", cmd, filename, username);
+    log_message("INFO", log_msg, "0.0.0.0", 0, username);
+    
+    send_response(client_fd, response);
+}
+
+void handle_delete(int client_fd, const char *request, const char *username) {
+    char filename[MAX_FILENAME] = {0};
+    parse_json_string(request, "filename", filename, sizeof(filename));
+    
+    pthread_mutex_lock(&files_mutex);
+    
+    FileMetadata *file = lookup_file(filename);
+    if (!file) {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"FILE_NOT_FOUND\"}");
+        pthread_mutex_unlock(&files_mutex);
+        return;
+    }
+    
+    // Check if requester is owner
+    if (strcmp(file->owner, username) != 0) {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"UNAUTHORIZED\"}");
+        pthread_mutex_unlock(&files_mutex);
+        return;
+    }
+    
+    // Mark file as inactive
+    file->active = 0;
+    
+    // Remove from cache
+    cache_remove(filename);
+    
+    pthread_mutex_unlock(&files_mutex);
+    
+    // TODO: Forward DELETE to SS
+    
+    char log_msg[256];
+    snprintf(log_msg, sizeof(log_msg), "File deleted: %s by %s", filename, username);
+    log_message("INFO", log_msg, "0.0.0.0", 0, username);
+    
+    save_metadata();
+    send_response(client_fd, "{\"status\":\"OK\",\"msg\":\"File deleted\"}");
+}
+
+void handle_exec(int client_fd, const char *request, const char *username) {
+    char filename[MAX_FILENAME] = {0};
+    parse_json_string(request, "filename", filename, sizeof(filename));
+    
+    pthread_mutex_lock(&files_mutex);
+    
+    FileMetadata *file = lookup_file(filename);
+    if (!file) {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"FILE_NOT_FOUND\"}");
+        pthread_mutex_unlock(&files_mutex);
+        return;
+    }
+    
+    // Check read access
+    if (!check_access(file, username, "R")) {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"UNAUTHORIZED\"}");
+        pthread_mutex_unlock(&files_mutex);
+        return;
+    }
+    
+    char ss_ip[INET_ADDRSTRLEN];
+    int ss_port = file->ss_port;
+    strcpy(ss_ip, file->ss_ip);
+    
+    pthread_mutex_unlock(&files_mutex);
+    
+    // TODO: Connect to SS, get file content, execute commands, return output
+    // For now, return placeholder
+    send_response(client_fd, "{\"status\":\"OK\",\"output\":\"EXEC feature under development\"}");
+    
+    char log_msg[256];
+    snprintf(log_msg, sizeof(log_msg), "EXEC: %s by %s", filename, username);
+    log_message("INFO", log_msg, "0.0.0.0", 0, username);
+}
+
+void send_response(int fd, const char *response) {
+    int len = strlen(response);
+    send(fd, response, len, 0);
+}
+
+char *read_request(int fd) {
+    char *buffer = (char *)malloc(BUFFER_SIZE);
+    if (!buffer) return NULL;
+    
+    int bytes_read = recv(fd, buffer, BUFFER_SIZE - 1, 0);
+    if (bytes_read <= 0) {
+        free(buffer);
+        return NULL;
+    }
+    
+    buffer[bytes_read] = '\0';
+    return buffer;
+}
+
+void parse_json_string(const char *json, const char *key, char *value, int max_len) {
+    char search_key[128];
+    snprintf(search_key, sizeof(search_key), "\"%s\"", key);
+    
+    const char *pos = strstr(json, search_key);
+    if (!pos) return;
+    
+    pos = strchr(pos, ':');
+    if (!pos) return;
+    pos++;
+    
+    while (*pos == ' ' || *pos == '\t') pos++;
+    
+    if (*pos == '"') {
+        pos++;
+        const char *end = strchr(pos, '"');
+        if (end) {
+            int len = end - pos;
+            if (len >= max_len) len = max_len - 1;
+            strncpy(value, pos, len);
+            value[len] = '\0';
+        }
+    }
+}
+
+int parse_json_int(const char *json, const char *key) {
+    char search_key[128];
+    snprintf(search_key, sizeof(search_key), "\"%s\"", key);
+    
+    const char *pos = strstr(json, search_key);
+    if (!pos) return 0;
+    
+    pos = strchr(pos, ':');
+    if (!pos) return 0;
+    pos++;
+    
+    while (*pos == ' ' || *pos == '\t') pos++;
+    
+    return atoi(pos);
+}
+
+void save_metadata() {
+    FILE *fp = fopen("name_server/metadata_store.json", "w");
+    if (!fp) return;
+    
+    fprintf(fp, "{\n  \"users\": [");
+    
+    int first = 1;
+    for (int i = 0; i < client_count; i++) {
+        if (clients[i].active) {
+            if (!first) fprintf(fp, ",");
+            first = 0;
+            fprintf(fp, "\"%s\"", clients[i].username);
+        }
+    }
+    
+    fprintf(fp, "],\n  \"files\": {\n");
+    
+    first = 1;
+    for (int i = 0; i < MAX_FILES; i++) {
+        HashNode *node = file_hash_table[i];
+        while (node) {
+            FileMetadata *file = node->file;
+            if (file->active) {
+                if (!first) fprintf(fp, ",\n");
+                first = 0;
+                
+                fprintf(fp, "    \"%s\": {\"owner\": \"%s\", \"ss_ip\": \"%s\", \"ss_port\": %d}",
+                        file->filename, file->owner, file->ss_ip, file->ss_port);
+            }
+            node = node->next;
+        }
+    }
+    
+    fprintf(fp, "\n  }\n}\n");
+    fclose(fp);
+}
+
+void load_metadata() {
+    // TODO: Implement JSON parsing to load metadata
+    // For now, start with empty state
+}
