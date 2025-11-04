@@ -4,6 +4,7 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <sys/stat.h>
+#include <errno.h>
 
 #define DATA_DIR "./data/"
 #define SNAP_DIR "./snapshots/"
@@ -27,6 +28,17 @@ void build_snapshot_path(char *dest, const char *filename) {
 
 int file_exists(const char *path) {
     return access(path, F_OK) == 0;
+}
+
+void send_json(int client, const char* json)
+{
+    char msg[MAX_MSG];
+    int n=snprintf(msg, sizeof(msg), "%s\n", json);
+    if(n>0)
+    {
+        ssize_t w=write(client, msg, n);
+        (void)w;
+    }
 }
 
 char *load_file(const char *filename) {
@@ -68,16 +80,17 @@ void save_snapshot(const char *filename, const char *content) {
 void handle_read(int client, const char *filename) {
     char *content = load_file(filename);
     if (!content) {
-        write(client, "{ \"status\":\"ERR\", \"reason\":\"FILE_NOT_FOUND\" }\n", 55);
+        send_json(client, "{ \"status\":\"ERR\", \"reason\":\"FILE_NOT_FOUND\" }");
         return;
     }
+
 
     char response[MAX_MSG];
     snprintf(response, sizeof(response),
              "{ \"status\":\"OK\", \"content\":\"%s\" }\n",
              content);
 
-    write(client, response, strlen(response));
+    send_json(client, response);
     free(content);
 }
 
@@ -87,7 +100,7 @@ void handle_write(int client, const char *filename, const char *newcontent) {
 
     save_file(filename, newcontent);
 
-    write(client, "{ \"status\":\"OK\", \"msg\":\"WRITE DONE\" }\n", 45);
+    send_json(client, "{ \"status\":\"OK\", \"msg\":\"WRITE DONE\" }");
 }
 
 //understand this part later
@@ -106,23 +119,83 @@ void parse_and_handle(int client, char *buf) {
         return;
     }
 
-    write(client, "{ \"status\":\"ERR\", \"reason\":\"UNKNOWN_CMD\" }\n", 50);
+    send_json(client, "{ \"status\":\"ERR\", \"reason\":\"UNKNOWN_CMD\" }");
+
 }
 //till here
 
+// void handle_client(int client_sock) {
+//     char buffer[MAX_MSG];
+//     while(1)
+//     {
+//         memset(buffer, 0, sizeof(buffer));
+//         int bytes_read = read(client_sock, buffer, sizeof(buffer) - 1);
+//         if(bytes_read<=0) break;
+//     }
+//     // buffer[strcspn(buffer, "\r\n")];
+//     read(client_sock, buffer, sizeof(buffer));
+//     printf("[SS] Received: %s\n", buffer);
+//     parse_and_handle(client_sock, buffer);
+// }
+
 void handle_client(int client_sock) {
     char buffer[MAX_MSG];
-    while(1)
-    {
+    ssize_t bytes_read;
+
+    // Buffer to hold leftover data from previous reads
+    char workbuf[MAX_MSG];
+    size_t worklen = 0;
+    workbuf[0] = '\0';
+
+    while (1) {
         memset(buffer, 0, sizeof(buffer));
-        int bytes_read = read(client_sock, buffer, sizeof(buffer) - 1);
-        if(bytes_read<=0) break;
+        bytes_read = read(client_sock, buffer, sizeof(buffer) - 1);
+
+        if (bytes_read <= 0) {
+            // Client closed connection or error
+            break;
+        }
+
+        // Append received data to work buffer
+        if (worklen + (size_t)bytes_read >= sizeof(workbuf) - 1) {
+            // Prevent overflow (reset if too big)
+            worklen = 0;
+        }
+
+        memcpy(workbuf + worklen, buffer, bytes_read);
+        worklen += bytes_read;
+        workbuf[worklen] = '\0';
+
+        // Process complete lines (commands end with newline)
+        char *line_start = workbuf;
+        while (1) {
+            char *nl = strchr(line_start, '\n');
+            if (!nl) break; // No complete command yet
+
+            *nl = '\0'; // End the command string here
+
+            // Remove trailing carriage return if present
+            size_t len = strlen(line_start);
+            if (len > 0 && line_start[len - 1] == '\r') {
+                line_start[len - 1] = '\0';
+            }
+
+            if (strlen(line_start) > 0) {
+                printf("[SS] Received: %s\n", line_start);
+                parse_and_handle(client_sock, line_start);
+            }
+
+            // Move to next part of buffer (after processed line)
+            line_start = nl + 1;
+        }
+
+        // Move leftover partial data to start of buffer
+        size_t remaining = strlen(line_start);
+        memmove(workbuf, line_start, remaining + 1);
+        worklen = remaining;
     }
-    // buffer[strcspn(buffer, "\r\n")];
-    read(client_sock, buffer, sizeof(buffer));
-    printf("[SS] Received: %s\n", buffer);
-    parse_and_handle(client_sock, buffer);
 }
+
 
 int main() {
     ensure_directories();
