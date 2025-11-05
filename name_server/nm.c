@@ -757,21 +757,23 @@ void handle_info(int client_fd, const char *request, const char *username) {
         return;
     }
     
-    // Build access list JSON
-    char access_json[1024] = "{";
+    // Build access list JSON array
+    char access_json[1024];
+    access_json[0] = '\0';
+    strcat(access_json, "[");
+
     char temp[256];
-    
-    // Owner always has RW
-    snprintf(temp, sizeof(temp), "\"%s\":\"RW\"", file->owner);
+    snprintf(temp, sizeof(temp), "{\"user\":\"%s\",\"mode\":\"RW\"}", file->owner);
     strcat(access_json, temp);
-    
+
     AccessEntry *entry = file->access_list;
     while (entry) {
-        snprintf(temp, sizeof(temp), ",\"%s\":\"%s\"", entry->username, entry->mode);
+        snprintf(temp, sizeof(temp), ",{\"user\":\"%s\",\"mode\":\"%s\"}", entry->username, entry->mode);
         strcat(access_json, temp);
         entry = entry->next;
     }
-    strcat(access_json, "}");
+
+    strcat(access_json, "]");
     
     char response[BUFFER_SIZE];
     snprintf(response, sizeof(response),
@@ -1163,7 +1165,7 @@ void save_metadata() {
     if (!fp) return;
     
     fprintf(fp, "{\n  \"users\": [");
-    
+
     int first = 1;
     for (int i = 0; i < client_count; i++) {
         if (clients[i].active) {
@@ -1172,9 +1174,9 @@ void save_metadata() {
             fprintf(fp, "\"%s\"", clients[i].username);
         }
     }
-    
+
     fprintf(fp, "],\n  \"files\": {\n");
-    
+
     first = 1;
     for (int i = 0; i < MAX_FILES; i++) {
         HashNode *node = file_hash_table[i];
@@ -1183,14 +1185,27 @@ void save_metadata() {
             if (file->active) {
                 if (!first) fprintf(fp, ",\n");
                 first = 0;
-                
-                fprintf(fp, "    \"%s\": {\"owner\": \"%s\", \"ss_ip\": \"%s\", \"ss_port\": %d}",
+
+                fprintf(fp, "    \"%s\": {\"owner\": \"%s\", \"ss_ip\": \"%s\", \"ss_port\": %d, \"access\": [",
                         file->filename, file->owner, file->ss_ip, file->ss_port);
+
+                AccessEntry *entry = file->access_list;
+                int first_access = 1;
+                while (entry) {
+                    if (!first_access) {
+                        fprintf(fp, ", ");
+                    }
+                    first_access = 0;
+                    fprintf(fp, "{\"user\": \"%s\", \"mode\": \"%s\"}", entry->username, entry->mode);
+                    entry = entry->next;
+                }
+
+                fprintf(fp, "]}");
             }
             node = node->next;
         }
     }
-    
+
     fprintf(fp, "\n  }\n}\n");
     fclose(fp);
 }
@@ -1275,6 +1290,66 @@ void load_metadata() {
                 file->last_accessed = file->created_at;
                 strcpy(file->last_accessed_by, file->owner);
                 file->access_list = NULL;
+
+                AccessEntry *head = NULL;
+                AccessEntry **tail = &head;
+
+                const char *access_pos = strstr(entry_buf, "\"access\"");
+                if (access_pos) {
+                    const char *array_start = strchr(access_pos, '[');
+                    if (array_start) {
+                        array_start++;
+                        while (*array_start) {
+                            while (*array_start && (isspace((unsigned char)*array_start) || *array_start == ',')) array_start++;
+                            if (*array_start == ']' || *array_start == '\0') break;
+                            if (*array_start != '{') {
+                                array_start++;
+                                continue;
+                            }
+
+                            array_start++;
+                            int obj_depth = 1;
+                            const char *obj_cursor = array_start;
+                            while (*obj_cursor && obj_depth > 0) {
+                                if (*obj_cursor == '{') obj_depth++;
+                                else if (*obj_cursor == '}') obj_depth--;
+                                obj_cursor++;
+                            }
+                            if (obj_depth != 0) {
+                                break;
+                            }
+
+                            size_t obj_len = (size_t)((obj_cursor - 1) - array_start);
+                            if (obj_len >= 256) obj_len = 255;
+                            char access_obj[256];
+                            memcpy(access_obj, array_start, obj_len);
+                            access_obj[obj_len] = '\0';
+
+                            AccessEntry *new_entry = (AccessEntry *)malloc(sizeof(AccessEntry));
+                            if (!new_entry) {
+                                break;
+                            }
+                            memset(new_entry, 0, sizeof(*new_entry));
+                            parse_json_string(access_obj, "user", new_entry->username, sizeof(new_entry->username));
+                            parse_json_string(access_obj, "mode", new_entry->mode, sizeof(new_entry->mode));
+                            if (new_entry->username[0] == '\0') {
+                                free(new_entry);
+                                array_start = obj_cursor;
+                                continue;
+                            }
+                            if (new_entry->mode[0] == '\0') {
+                                strcpy(new_entry->mode, "R");
+                            }
+                            new_entry->next = NULL;
+                            *tail = new_entry;
+                            tail = &new_entry->next;
+
+                            array_start = obj_cursor;
+                        }
+                    }
+                }
+
+                file->access_list = head;
 
                 insert_file(file);
 
