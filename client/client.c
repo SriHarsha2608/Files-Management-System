@@ -56,10 +56,19 @@ int main() {
         return 1;
     }
     
-    char register_msg[256];
+    // Get local IP address from the socket
+    struct sockaddr_in local_addr;
+    socklen_t addr_len = sizeof(local_addr);
+    char client_ip[INET_ADDRSTRLEN] = "127.0.0.1";
+    
+    if (getsockname(nm_fd, (struct sockaddr*)&local_addr, &addr_len) == 0) {
+        inet_ntop(AF_INET, &local_addr.sin_addr, client_ip, INET_ADDRSTRLEN);
+    }
+    
+    char register_msg[512];
     snprintf(register_msg, sizeof(register_msg),
-             "{\"cmd\":\"register_client\",\"username\":\"%s\"}",
-             current_username);
+             "{\"cmd\":\"register_client\",\"username\":\"%s\",\"ip\":\"%s\",\"nm_port\":%d,\"ss_port\":%d}",
+             current_username, client_ip, NM_PORT, NM_PORT + 100);
     
     send_message(nm_fd, register_msg);
     char *response = receive_message(nm_fd);
@@ -275,8 +284,19 @@ void parse_json_string(const char *json, const char *key, char *value, int max_l
     
     if (*pos == '"') {
         pos++;
-        const char *end = strchr(pos, '"');
-        if (end) {
+        // Find the end quote, handling escaped quotes
+        const char *end = pos;
+        while (*end) {
+            if (*end == '\\' && *(end + 1)) {
+                end += 2; // Skip escaped character
+            } else if (*end == '"') {
+                break; // Found unescaped closing quote
+            } else {
+                end++;
+            }
+        }
+        
+        if (*end == '"') {
             int len = end - pos;
             if (len >= max_len) len = max_len - 1;
             strncpy(value, pos, len);
@@ -361,8 +381,12 @@ void print_view_response(const char *response, const char *flags) {
                         words = parse_json_int(entry, "words");
                         chars = parse_json_int(entry, "chars");
                         
-                        printf("| %-10s | %5d | %5d | 2025-11-04 00:00 | %-5s |\n",
-                               filename, words, chars, owner);
+                        // Parse timestamp from JSON if available
+                        char timestamp[32] = "2025-11-04 00:00";
+                        parse_json_string(entry, "last_accessed", timestamp, sizeof(timestamp));
+                        
+                        printf("| %-10s | %5d | %5d | %-16s | %-5s |\n",
+                               filename, words, chars, timestamp, owner);
                         
                         pos = end + 1;
                     }
@@ -697,9 +721,11 @@ void handle_write(const char *filename, int sentence_index) {
                 if (strstr(ss_response, "\"status\":\"OK\"")) {
                     printf("Write Successful!\n");
                 } else {
-                    printf("Write Failed\n");
+                    printf("Write Failed: %s\n", ss_response);
                 }
                 free(ss_response);
+            } else {
+                printf("Write Failed: No response from server\n");
             }
             break;
         }
@@ -891,6 +917,9 @@ void handle_exec(const char *filename) {
     char *response = receive_message(nm_fd);
     
     if (response) {
+        // Debug: show raw response
+        printf("DEBUG: Raw JSON: %s\n", response);
+        
         if (strstr(response, "\"status\":\"ERR\"")) {
             char reason[128] = {0};
             parse_json_string(response, "reason", reason, sizeof(reason));
@@ -898,7 +927,33 @@ void handle_exec(const char *filename) {
         } else {
             char output[BUFFER_SIZE] = {0};
             parse_json_string(response, "output", output, sizeof(output));
-            printf("%s\n", output);
+            
+            // Debug: show extracted output
+            printf("DEBUG: Extracted output: [%s]\n", output);
+            
+            // Unescape newlines for proper display
+            char unescaped[BUFFER_SIZE];
+            int j = 0;
+            for (int i = 0; i < (int)strlen(output) && j < BUFFER_SIZE - 1; i++) {
+                if (output[i] == '\\' && output[i+1] == 'n') {
+                    unescaped[j++] = '\n';
+                    i++;
+                } else if (output[i] == '\\' && output[i+1] == '\\') {
+                    unescaped[j++] = '\\';
+                    i++;
+                } else if (output[i] == '\\' && output[i+1] == '"') {
+                    unescaped[j++] = '"';
+                    i++;
+                } else {
+                    unescaped[j++] = output[i];
+                }
+            }
+            unescaped[j] = '\0';
+            
+            printf("%s", unescaped);
+            if (unescaped[strlen(unescaped)-1] != '\n') {
+                printf("\n");
+            }
         }
         free(response);
     }

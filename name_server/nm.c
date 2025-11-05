@@ -21,6 +21,8 @@
 #define CACHE_SIZE 50
 
 // LRU Cache structures
+// Forward declaration so we can use pointers to FileMetadata before it's defined
+typedef struct FileMetadata FileMetadata;
 typedef struct CacheNode {
     char filename[MAX_FILENAME];
     FileMetadata *file;
@@ -62,7 +64,9 @@ typedef struct AccessEntry {
     struct AccessEntry *next;
 } AccessEntry;
 
-typedef struct {
+/* Define the FileMetadata struct with a tag so the earlier forward-declaration
+   `typedef struct FileMetadata FileMetadata;` refers to this type. */
+struct FileMetadata {
     char filename[MAX_FILENAME];
     char owner[MAX_USERNAME];
     char ss_ip[INET_ADDRSTRLEN];
@@ -73,7 +77,7 @@ typedef struct {
     time_t last_modified;
     time_t last_accessed;
     char last_accessed_by[MAX_USERNAME];
-} FileMetadata;
+};
 
 typedef struct HashNode {
     char key[MAX_FILENAME];
@@ -337,9 +341,9 @@ void cache_put(const char *filename, FileMetadata *file) {
         }
         file_cache.tail = lru->prev;
         
-        char log_msg[256];
-        snprintf(log_msg, sizeof(log_msg), "Cache evicted (LRU): %s", lru->filename);
-        log_message("INFO", log_msg, "0.0.0.0", 0, "cache");
+    char log_msg[512];
+    snprintf(log_msg, sizeof(log_msg), "Cache evicted (LRU): %s", lru->filename);
+    log_message("INFO", log_msg, "0.0.0.0", 0, "cache");
         
         free(lru);
         file_cache.size--;
@@ -498,9 +502,9 @@ void handle_register_client(int client_fd, const char *request, const char *clie
         clients[client_count].connected_at = time(NULL);
         client_count++;
         
-        char log_msg[256];
-        snprintf(log_msg, sizeof(log_msg), "Client registered: %s", username);
-        log_message("INFO", log_msg, client_ip, 0, username);
+    char log_msg[512];
+    snprintf(log_msg, sizeof(log_msg), "Client registered: %s", username);
+    log_message("INFO", log_msg, client_ip, 0, username);
         
         send_response(client_fd, "{\"status\":\"OK\",\"msg\":\"Registered successfully\"}");
     } else {
@@ -511,6 +515,7 @@ void handle_register_client(int client_fd, const char *request, const char *clie
 }
 
 void handle_register_ss(int ss_fd, const char *request, const char *ss_ip) {
+    (void)ss_ip; // ss_ip currently unused; silence compiler warning
     char ip[INET_ADDRSTRLEN] = {0};
     parse_json_string(request, "ip", ip, sizeof(ip));
     int nm_port = parse_json_int(request, "nm_port");
@@ -531,7 +536,7 @@ void handle_register_ss(int ss_fd, const char *request, const char *ss_ip) {
         
         ss_count++;
         
-        char log_msg[256];
+    char log_msg[512];
         snprintf(log_msg, sizeof(log_msg), "Storage Server registered: %s:%d", ip, client_port);
         log_message("INFO", log_msg, ip, client_port, "SS");
         
@@ -574,9 +579,14 @@ void handle_view(int client_fd, const char *request, const char *username) {
                     
                     if (show_details) {
                         char entry[512];
+                        // Format timestamp as "YYYY-MM-DD HH:MM"
+                        struct tm *tm_info = localtime(&file->last_accessed);
+                        char timestamp[32];
+                        strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M", tm_info);
+                        
                         snprintf(entry, sizeof(entry),
-                                "{\"filename\":\"%s\",\"owner\":\"%s\",\"words\":0,\"chars\":0}",
-                                file->filename, file->owner);
+                                "{\"filename\":\"%s\",\"owner\":\"%s\",\"words\":0,\"chars\":0,\"last_accessed\":\"%s\"}",
+                                file->filename, file->owner, timestamp);
                         strcat(response, entry);
                     } else {
                         char entry[300];
@@ -672,7 +682,7 @@ void handle_create(int client_fd, const char *request, const char *username) {
             "{\"status\":\"OK\",\"ss_ip\":\"%s\",\"ss_port\":%d}",
             ss->ip, ss->client_port);
     
-    char log_msg[256];
+    char log_msg[512];
     snprintf(log_msg, sizeof(log_msg), "File created: %s by %s", filename, username);
     log_message("INFO", log_msg, "0.0.0.0", 0, username);
     
@@ -767,7 +777,7 @@ void handle_addaccess(int client_fd, const char *request, const char *username) 
     
     pthread_mutex_unlock(&files_mutex);
     
-    char log_msg[256];
+    char log_msg[512];
     snprintf(log_msg, sizeof(log_msg), "Access added: %s to %s for %s", mode, target, filename);
     log_message("INFO", log_msg, "0.0.0.0", 0, username);
     
@@ -849,7 +859,7 @@ void handle_file_operation(int client_fd, const char *request, const char *usern
     
     pthread_mutex_unlock(&files_mutex);
     
-    char log_msg[256];
+    char log_msg[512];
     snprintf(log_msg, sizeof(log_msg), "%s operation: %s by %s", cmd, filename, username);
     log_message("INFO", log_msg, "0.0.0.0", 0, username);
     
@@ -886,7 +896,7 @@ void handle_delete(int client_fd, const char *request, const char *username) {
     
     // TODO: Forward DELETE to SS
     
-    char log_msg[256];
+    char log_msg[512];
     snprintf(log_msg, sizeof(log_msg), "File deleted: %s by %s", filename, username);
     log_message("INFO", log_msg, "0.0.0.0", 0, username);
     
@@ -920,12 +930,117 @@ void handle_exec(int client_fd, const char *request, const char *username) {
     
     pthread_mutex_unlock(&files_mutex);
     
-    // TODO: Connect to SS, get file content, execute commands, return output
-    // For now, return placeholder
-    send_response(client_fd, "{\"status\":\"OK\",\"output\":\"EXEC feature under development\"}");
+    // Connect to SS to get file content
+    int ss_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (ss_fd < 0) {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"SS_CONNECTION_FAILED\"}");
+        return;
+    }
     
-    char log_msg[256];
-    snprintf(log_msg, sizeof(log_msg), "EXEC: %s by %s", filename, username);
+    struct sockaddr_in ss_addr;
+    ss_addr.sin_family = AF_INET;
+    ss_addr.sin_port = htons(ss_port);
+    inet_pton(AF_INET, ss_ip, &ss_addr.sin_addr);
+    
+    if (connect(ss_fd, (struct sockaddr *)&ss_addr, sizeof(ss_addr)) < 0) {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"SS_CONNECTION_FAILED\"}");
+        close(ss_fd);
+        return;
+    }
+    
+    // Request file content from SS
+    char ss_request[512];
+    snprintf(ss_request, sizeof(ss_request),
+             "{\"cmd\":\"READ\",\"username\":\"%s\",\"filename\":\"%s\"}",
+             username, filename);
+    send(ss_fd, ss_request, strlen(ss_request), 0);
+    
+    // Receive file content
+    char *ss_response = (char *)malloc(BUFFER_SIZE);
+    if (!ss_response) {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"MEMORY_ERROR\"}");
+        close(ss_fd);
+        return;
+    }
+    
+    int bytes_read = recv(ss_fd, ss_response, BUFFER_SIZE - 1, 0);
+    close(ss_fd);
+    
+    if (bytes_read <= 0) {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"SS_READ_FAILED\"}");
+        free(ss_response);
+        return;
+    }
+    ss_response[bytes_read] = '\0';
+    
+    // Parse content from JSON response
+    char content[BUFFER_SIZE] = {0};
+    const char *content_start = strstr(ss_response, "\"content\":\"");
+    if (content_start) {
+        content_start += 11; // Skip past "content":"
+        const char *content_end = strchr(content_start, '"');
+        if (content_end) {
+            int content_len = content_end - content_start;
+            if (content_len < BUFFER_SIZE) {
+                strncpy(content, content_start, content_len);
+                content[content_len] = '\0';
+            }
+        }
+    }
+    
+    free(ss_response);
+    
+    if (strlen(content) == 0) {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"EMPTY_FILE\"}");
+        return;
+    }
+    
+    // Execute commands and capture output
+    char exec_output[BUFFER_SIZE * 2] = {0};
+    FILE *pipe = popen(content, "r");
+    if (!pipe) {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"EXEC_FAILED\"}");
+        return;
+    }
+    
+    char buffer[1024];
+    while (fgets(buffer, sizeof(buffer), pipe) != NULL) {
+        if (strlen(exec_output) + strlen(buffer) < sizeof(exec_output) - 1) {
+            strcat(exec_output, buffer);
+        }
+    }
+    
+    int exit_code = pclose(pipe);
+    
+    // Escape output for JSON (simple escape for quotes and newlines)
+    char escaped_output[BUFFER_SIZE * 2];
+    int j = 0;
+    for (int i = 0; i < (int)strlen(exec_output) && j < (int)sizeof(escaped_output) - 2; i++) {
+        if (exec_output[i] == '"') {
+            escaped_output[j++] = '\\';
+            escaped_output[j++] = '"';
+        } else if (exec_output[i] == '\n') {
+            escaped_output[j++] = '\\';
+            escaped_output[j++] = 'n';
+        } else if (exec_output[i] == '\\') {
+            escaped_output[j++] = '\\';
+            escaped_output[j++] = '\\';
+        } else {
+            escaped_output[j++] = exec_output[i];
+        }
+    }
+    escaped_output[j] = '\0';
+    
+    // Send response with output
+    char response[BUFFER_SIZE * 3];
+    snprintf(response, sizeof(response),
+             "{\"status\":\"OK\",\"output\":\"%s\",\"exit_code\":%d}",
+             escaped_output, WEXITSTATUS(exit_code));
+    send_response(client_fd, response);
+    
+    char log_msg[512];
+    snprintf(log_msg, sizeof(log_msg), "EXEC: %s by %s (exit_code=%d)", 
+             filename, username, WEXITSTATUS(exit_code));
     log_message("INFO", log_msg, "0.0.0.0", 0, username);
 }
 

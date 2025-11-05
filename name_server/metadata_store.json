@@ -1,4 +1,7 @@
 {
-  "users": [],
-  "files": {}
+  "users": ["ha","h2"],
+  "files": {
+    "test2.txt": {"owner": "h2", "ss_ip": "127.0.0.1", "ss_port": 9100},
+    "test.txt": {"owner": "ha", "ss_ip": "127.0.0.1", "ss_port": 9100}
+  }
 }
