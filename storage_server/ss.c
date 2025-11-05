@@ -10,6 +10,8 @@
 
 #define DATA_DIR "./data/"
 #define SNAP_DIR "./snapshots/"
+#define NM_IP "127.0.0.1"
+#define NM_PORT 9000
 #define MAX_FILENAME 256
 #define MAX_MSG 4096
 #define MAX_LOCKS 128
@@ -58,6 +60,8 @@ static char *join_sentences(char **sentences, int count);
 static char *json_escape(const char *src);
 static int save_file_atomic(const char *filename, const char *content);
 static bool file_has_active_lock(const char *filename);
+static void register_with_nm(void);
+static void handle_create_file(int client, const char *filename, const char *initial_content);
 
 void ensure_directories() {
     mkdir(DATA_DIR, 0777);
@@ -111,7 +115,7 @@ static void send_plain_line(int client, const char *line, size_t len) {
     if (len > 0) {
         write(client, line, len);
     }
-    write(client, "\n", 1);
+    write(client, "", 1);
 }
 
 static const char *skip_spaces(const char *p) {
@@ -536,6 +540,29 @@ void save_snapshot(const char *filename, const char *content) {
     fclose(f);
 }
 
+static void handle_create_file(int client, const char *filename, const char *initial_content) {
+    if (!filename || !*filename) {
+        send_error(client, "BAD_REQUEST");
+        return;
+    }
+
+    char path[512];
+    build_filepath(path, filename);
+
+    if (file_exists(path)) {
+        send_error(client, "ALREADY_EXISTS");
+        return;
+    }
+
+    const char *content = initial_content ? initial_content : "";
+    if (save_file_atomic(filename, content) != 0) {
+        send_error(client, "UNKNOWN");
+        return;
+    }
+
+    send_ok_message(client, "CREATED");
+}
+
 void handle_read(int client, const char *filename) {
     char *content = load_file(filename);
     if (!content) {
@@ -558,6 +585,51 @@ void handle_read(int client, const char *filename) {
     send_json(client, response);
     free(escaped);
     free(content);
+}
+
+static void register_with_nm(void) {
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) {
+        perror("[SS] socket");
+        return;
+    }
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(NM_PORT);
+    if (inet_pton(AF_INET, NM_IP, &addr.sin_addr) <= 0) {
+        perror("[SS] inet_pton");
+        close(sock);
+        return;
+    }
+
+    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        perror("[SS] connect NM");
+        close(sock);
+        return;
+    }
+
+    char msg[256];
+    int n = snprintf(msg, sizeof(msg),
+                     "{ \"cmd\":\"register_ss\", \"ip\":\"%s\", \"nm_port\":%d, \"client_port\":%d }\n",
+                     NM_IP, NM_PORT, CLIENT_PORT);
+    if (n > 0) {
+        if (write(sock, msg, (size_t)n) < 0) {
+            perror("[SS] register send");
+            close(sock);
+            return;
+        }
+    }
+
+    char buf[256];
+    ssize_t r = read(sock, buf, sizeof(buf) - 1);
+    if (r > 0) {
+        buf[r] = '\0';
+        printf("[SS] NM reply: %s\n", buf);
+    }
+
+    close(sock);
 }
 
 static bool file_has_active_lock(const char *filename) {
@@ -593,10 +665,28 @@ static void handle_write_begin(int client, const char *filename, int sentence_in
 
     char **sentences = NULL;
     int sentence_count = 0;
-    if (!split_into_sentences(content, &sentences, &sentence_count) || sentence_count == 0) {
+    if (!split_into_sentences(content, &sentences, &sentence_count)) {
         free(content);
         send_error(client, "INVALID_INDEX");
         return;
+    }
+
+    if (sentence_count == 0) {
+        free(sentences);
+        sentences = malloc(sizeof(char *));
+        if (!sentences) {
+            free(content);
+            send_error(client, "UNKNOWN");
+            return;
+        }
+        sentences[0] = strdup("");
+        if (!sentences[0]) {
+            free(sentences);
+            free(content);
+            send_error(client, "UNKNOWN");
+            return;
+        }
+        sentence_count = 1;
     }
 
     if (sentence_index >= sentence_count) {
@@ -824,6 +914,20 @@ static void parse_and_handle(int client, char *buf, WriteSession *session) {
         return;
     }
 
+    if (strcmp(cmd, "CREATE") == 0) {
+        char filename[MAX_FILENAME];
+        if (!json_get_string(buf, "filename", filename, sizeof(filename))) {
+            send_error(client, "BAD_REQUEST");
+            return;
+        }
+        char content[MAX_MSG];
+        if (!json_get_string(buf, "content", content, sizeof(content))) {
+            content[0] = '\0';
+        }
+        handle_create_file(client, filename, content);
+        return;
+    }
+
     if (strcmp(cmd, "WRITE") == 0) {
         char filename[MAX_FILENAME];
         if (!json_get_string(buf, "filename", filename, sizeof(filename))) {
@@ -952,6 +1056,8 @@ void handle_client(int client_sock) {
 
 int main() {
     ensure_directories();
+
+    register_with_nm();
 
     int server_sock, client_sock;
     struct sockaddr_in server_addr, client_addr;

@@ -252,7 +252,17 @@ int connect_to_ss(const char *ip, int port) {
 }
 
 void send_message(int fd, const char *message) {
-    send(fd, message, strlen(message), 0);
+    size_t len = strlen(message);
+    char *payload = (char *)malloc(len + 2);
+    if (!payload) {
+        send(fd, message, len, 0);
+        return;
+    }
+    memcpy(payload, message, len);
+    payload[len] = '\n';
+    payload[len + 1] = '\0';
+    send(fd, payload, len + 1, 0);
+    free(payload);
 }
 
 char *receive_message(int fd) {
@@ -739,6 +749,20 @@ void handle_write(const char *filename, int sentence_index) {
                      "{\"cmd\":\"UPDATE\",\"word_index\":%d,\"content\":\"%s\"}",
                      word_index, content);
             send_message(ss_fd, update);
+            ss_response = receive_message(ss_fd);
+            if (ss_response) {
+                if (strstr(ss_response, "\"status\":\"ERR\"")) {
+                    char reason[128] = {0};
+                    parse_json_string(ss_response, "reason", reason, sizeof(reason));
+                    printf("Update Failed: %s\n", reason);
+                } else {
+                    printf("Update acknowledged.\n");
+                }
+                free(ss_response);
+            } else {
+                printf("Update Failed: No response from server\n");
+                break;
+            }
         }
         
         printf("Client: ");

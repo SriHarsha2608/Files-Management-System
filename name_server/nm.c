@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <ctype.h>
 
 #define NM_PORT 9000
 #define MAX_CLIENTS 100
@@ -635,57 +636,110 @@ void handle_list(int client_fd, const char *username) {
 void handle_create(int client_fd, const char *request, const char *username) {
     char filename[MAX_FILENAME] = {0};
     parse_json_string(request, "filename", filename, sizeof(filename));
-    
-    pthread_mutex_lock(&files_mutex);
-    
-    // Check if file already exists
-    if (lookup_file(filename)) {
-        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"ALREADY_EXISTS\"}");
-        pthread_mutex_unlock(&files_mutex);
+    if (strlen(filename) == 0) {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"BAD_REQUEST\"}");
         return;
     }
-    
-    // Find an active storage server (simple round-robin)
+
+    pthread_mutex_lock(&files_mutex);
+    if (lookup_file(filename)) {
+        pthread_mutex_unlock(&files_mutex);
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"ALREADY_EXISTS\"}");
+        return;
+    }
+    pthread_mutex_unlock(&files_mutex);
+
     pthread_mutex_lock(&ss_mutex);
     if (ss_count == 0) {
-        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"NO_SS_AVAILABLE\"}");
         pthread_mutex_unlock(&ss_mutex);
-        pthread_mutex_unlock(&files_mutex);
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"NO_SS_AVAILABLE\"}");
         return;
     }
-    
-    StorageServer *ss = &storage_servers[0]; // Simple: use first SS
+
+    char ss_ip[INET_ADDRSTRLEN];
+    int ss_port = storage_servers[0].client_port;
+    strcpy(ss_ip, storage_servers[0].ip);
     pthread_mutex_unlock(&ss_mutex);
-    
-    // Create file metadata
+
+    int ss_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (ss_fd < 0) {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"SS_DOWN\"}");
+        return;
+    }
+
+    struct sockaddr_in ss_addr;
+    ss_addr.sin_family = AF_INET;
+    ss_addr.sin_port = htons(ss_port);
+    inet_pton(AF_INET, ss_ip, &ss_addr.sin_addr);
+
+    if (connect(ss_fd, (struct sockaddr *)&ss_addr, sizeof(ss_addr)) < 0) {
+        close(ss_fd);
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"SS_DOWN\"}");
+        return;
+    }
+
+    char ss_request[512];
+    int len = snprintf(ss_request, sizeof(ss_request),
+                       "{\"cmd\":\"CREATE\",\"filename\":\"%s\",\"content\":\"\"}\n",
+                       filename);
+    send(ss_fd, ss_request, len, 0);
+
+    char ss_response[512];
+    int bytes = recv(ss_fd, ss_response, sizeof(ss_response) - 1, 0);
+    close(ss_fd);
+    if (bytes <= 0) {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"SS_DOWN\"}");
+        return;
+    }
+    ss_response[bytes] = '\0';
+
+    if (strstr(ss_response, "\"status\":\"ERR\"")) {
+        char reason[128] = {0};
+        parse_json_string(ss_response, "reason", reason, sizeof(reason));
+        if (strlen(reason) == 0) strcpy(reason, "UNKNOWN");
+        char err[256];
+        snprintf(err, sizeof(err), "{\"status\":\"ERR\",\"reason\":\"%s\"}", reason);
+        send_response(client_fd, err);
+        return;
+    }
+
     FileMetadata *file = (FileMetadata *)malloc(sizeof(FileMetadata));
+    if (!file) {
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"UNKNOWN\"}");
+        return;
+    }
+
+    memset(file, 0, sizeof(*file));
     strcpy(file->filename, filename);
     strcpy(file->owner, username);
-    strcpy(file->ss_ip, ss->ip);
-    file->ss_port = ss->client_port;
+    strcpy(file->ss_ip, ss_ip);
+    file->ss_port = ss_port;
     file->access_list = NULL;
     file->active = 1;
     file->created_at = time(NULL);
-    file->last_modified = time(NULL);
-    file->last_accessed = time(NULL);
+    file->last_modified = file->created_at;
+    file->last_accessed = file->created_at;
     strcpy(file->last_accessed_by, username);
-    
+
+    pthread_mutex_lock(&files_mutex);
+    if (lookup_file(filename)) {
+        pthread_mutex_unlock(&files_mutex);
+        free(file);
+        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"ALREADY_EXISTS\"}");
+        return;
+    }
     insert_file(file);
-    
     pthread_mutex_unlock(&files_mutex);
-    
-    // Forward CREATE to SS
-    // TODO: Actually forward to SS
-    
+
     char response[256];
     snprintf(response, sizeof(response),
-            "{\"status\":\"OK\",\"ss_ip\":\"%s\",\"ss_port\":%d}",
-            ss->ip, ss->client_port);
-    
+             "{\"status\":\"OK\",\"ss_ip\":\"%s\",\"ss_port\":%d}",
+             ss_ip, ss_port);
+
     char log_msg[512];
     snprintf(log_msg, sizeof(log_msg), "File created: %s by %s", filename, username);
     log_message("INFO", log_msg, "0.0.0.0", 0, username);
-    
+
     save_metadata();
     send_response(client_fd, response);
 }
@@ -1142,6 +1196,92 @@ void save_metadata() {
 }
 
 void load_metadata() {
-    // TODO: Implement JSON parsing to load metadata
-    // For now, start with empty state
+    FILE *fp = fopen("name_server/metadata_store.json", "r");
+    if (!fp) {
+        return;
+    }
+
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return;
+    }
+    long size = ftell(fp);
+    if (size < 0) {
+        fclose(fp);
+        return;
+    }
+    rewind(fp);
+
+    char *json = (char *)malloc((size_t)size + 1);
+    if (!json) {
+        fclose(fp);
+        return;
+    }
+
+    size_t read_bytes = fread(json, 1, (size_t)size, fp);
+    fclose(fp);
+    json[read_bytes] = '\0';
+
+    const char *files_section = strstr(json, "\"files\"");
+    if (files_section) {
+        const char *cursor = strchr(files_section, '{');
+        if (cursor) {
+            cursor++;
+            while (*cursor) {
+                while (*cursor && (isspace((unsigned char)*cursor) || *cursor == ',')) cursor++;
+                if (*cursor == '}' || *cursor == '\0') break;
+                if (*cursor != '"') {
+                    cursor++;
+                    continue;
+                }
+                cursor++;
+                const char *fname_end = strchr(cursor, '"');
+                if (!fname_end) break;
+                char filename[MAX_FILENAME];
+                size_t fname_len = (size_t)(fname_end - cursor);
+                if (fname_len >= sizeof(filename)) fname_len = sizeof(filename) - 1;
+                memcpy(filename, cursor, fname_len);
+                filename[fname_len] = '\0';
+
+                const char *entry_start = strchr(fname_end, '{');
+                if (!entry_start) break;
+                entry_start++;
+                int brace_depth = 1;
+                const char *entry_end = entry_start;
+                while (*entry_end && brace_depth > 0) {
+                    if (*entry_end == '{') brace_depth++;
+                    else if (*entry_end == '}') brace_depth--;
+                    entry_end++;
+                }
+                if (brace_depth != 0) break;
+                size_t entry_len = (size_t)((entry_end - 1) - entry_start);
+                if (entry_len >= 1024) entry_len = 1023;
+                char entry_buf[1024];
+                memcpy(entry_buf, entry_start, entry_len);
+                entry_buf[entry_len] = '\0';
+
+                FileMetadata *file = (FileMetadata *)malloc(sizeof(FileMetadata));
+                if (!file) {
+                    break;
+                }
+                memset(file, 0, sizeof(*file));
+                strcpy(file->filename, filename);
+                parse_json_string(entry_buf, "owner", file->owner, sizeof(file->owner));
+                parse_json_string(entry_buf, "ss_ip", file->ss_ip, sizeof(file->ss_ip));
+                file->ss_port = parse_json_int(entry_buf, "ss_port");
+                file->active = 1;
+                file->created_at = time(NULL);
+                file->last_modified = file->created_at;
+                file->last_accessed = file->created_at;
+                strcpy(file->last_accessed_by, file->owner);
+                file->access_list = NULL;
+
+                insert_file(file);
+
+                cursor = entry_end;
+            }
+        }
+    }
+
+    free(json);
 }
