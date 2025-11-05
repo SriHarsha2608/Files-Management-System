@@ -897,6 +897,44 @@ static void handle_stream(int client, const char *filename) {
     free(content);
 }
 
+static void handle_stat(int client, const char *filename) {
+    char *content = load_file(filename);
+    if (!content) {
+        send_error(client, "FILE_NOT_FOUND");
+        return;
+    }
+
+    // Count words and characters (excluding whitespace for chars)
+    int word_count = 0;
+    int char_count = 0;
+    const char *p = content;
+    int in_word = 0;
+
+    while (*p) {
+        if (isspace((unsigned char)*p)) {
+            if (in_word) {
+                word_count++;
+                in_word = 0;
+            }
+        } else {
+            char_count++;
+            in_word = 1;
+        }
+        p++;
+    }
+    if (in_word) {
+        word_count++;
+    }
+
+    free(content);
+
+    char response[256];
+    snprintf(response, sizeof(response), 
+             "{\"status\":\"OK\",\"words\":%d,\"chars\":%d}\n", 
+             word_count, char_count);
+    send(client, response, strlen(response), 0);
+}
+
 static void parse_and_handle(int client, char *buf, WriteSession *session) {
     char cmd[32];
     if (!json_get_string(buf, "cmd", cmd, sizeof(cmd))) {
@@ -980,6 +1018,36 @@ static void parse_and_handle(int client, char *buf, WriteSession *session) {
             return;
         }
         handle_stream(client, filename);
+        return;
+    }
+
+    if (strcmp(cmd, "STAT") == 0) {
+        char filename[MAX_FILENAME];
+        if (!json_get_string(buf, "filename", filename, sizeof(filename))) {
+            send_error(client, "BAD_REQUEST");
+            return;
+        }
+        handle_stat(client, filename);
+        return;
+    }
+
+    if (strcmp(cmd, "DELETE") == 0) {
+        char filename[MAX_FILENAME];
+        if (!json_get_string(buf, "filename", filename, sizeof(filename))) {
+            send_error(client, "BAD_REQUEST");
+            return;
+        }
+        char filepath[512];
+        snprintf(filepath, sizeof(filepath), "%s/%s", DATA_DIR, filename);
+        if (remove(filepath) == 0) {
+            // Also remove snapshot if it exists
+            char snappath[512];
+            snprintf(snappath, sizeof(snappath), "%s/%s.bak", SNAP_DIR, filename);
+            remove(snappath);  // Ignore errors if snapshot doesn't exist
+            send_ok_message(client, NULL);
+        } else {
+            send_error(client, "FILE_NOT_FOUND");
+        }
         return;
     }
 

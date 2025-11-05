@@ -365,62 +365,74 @@ void print_view_response(const char *response, const char *flags) {
     int show_details = (strstr(flags, "l") != NULL);
     
     if (show_details) {
-        // Parse detailed view
+        // Parse detailed view - iterate through the files array
         printf("---------------------------------------------------------\n");
         printf("|  Filename  | Words | Chars | Last Access Time | Owner |\n");
         printf("|------------|-------|-------|------------------|-------|\n");
         
-        // Simple parsing - iterate through files array
-        const char *pos = strstr(response, "\"files\":[");
-        if (response) {
-            char fname[MAX_FILENAME] = {0};
-            char owner[MAX_USERNAME] = {0};
-            parse_json_string(response, "filename", fname, sizeof(fname));
-            parse_json_string(response, "owner", owner, sizeof(owner));
-            
-            printf("--> File: %s\n", fname);
-            printf("--> Owner: %s\n", owner);
-            printf("--> Created: 2025-11-04 00:00:00\n");
-            printf("--> Last Modified: 2025-11-04 00:00:00\n");
-            printf("--> Size: 0 bytes\n");
-
-            printf("--> Access Control:\n");
-            const char *access_pos = strstr(response, "\"access\":[");
-            if (access_pos) {
-                access_pos = strchr(access_pos, '[');
-                if (access_pos) {
-                    access_pos++;
-                    while (*access_pos && *access_pos != ']') {
-                        while (*access_pos == ' ' || *access_pos == '\n' || *access_pos == ',') access_pos++;
-                        if (*access_pos == ']') break;
-                        if (*access_pos != '{') {
-                            access_pos++;
-                            continue;
+        // Find the files array in the response
+        const char *files_start = strstr(response, "\"files\":[");
+        if (files_start) {
+            const char *cursor = strchr(files_start, '[');
+            if (cursor) {
+                cursor++; // Move past '['
+                
+                // Iterate through each file object in the array
+                while (*cursor) {
+                    // Skip whitespace and commas
+                    while (*cursor && (isspace((unsigned char)*cursor) || *cursor == ',')) cursor++;
+                    
+                    // Check if we've reached the end of the array
+                    if (*cursor == ']' || *cursor == '\0') break;
+                    
+                    // Find the file object
+                    if (*cursor == '{') {
+                        cursor++; // Move past '{'
+                        
+                        // Find the end of this object
+                        int depth = 1;
+                        const char *obj_start = cursor;
+                        const char *obj_end = cursor;
+                        while (*obj_end && depth > 0) {
+                            if (*obj_end == '{') depth++;
+                            else if (*obj_end == '}') depth--;
+                            obj_end++;
                         }
-                        access_pos++;
-                        const char *entry_end = strchr(access_pos, '}');
-                        if (!entry_end) break;
-                        size_t entry_len = (size_t)(entry_end - access_pos);
-                        char entry_json[256];
-                        if (entry_len >= sizeof(entry_json)) entry_len = sizeof(entry_json) - 1;
-                        memcpy(entry_json, access_pos, entry_len);
-                        entry_json[entry_len] = '\0';
-
-                        char user[MAX_USERNAME] = {0};
-                        char mode[8] = {0};
-                        parse_json_string(entry_json, "user", user, sizeof(user));
-                        parse_json_string(entry_json, "mode", mode, sizeof(mode));
-
-                        if (strlen(user) > 0 && strlen(mode) > 0) {
-                            printf("   - %s: %s\n", user, mode);
+                        
+                        if (depth != 0) break; // Malformed JSON
+                        
+                        // Extract the object
+                        size_t obj_len = (size_t)((obj_end - 1) - obj_start);
+                        if (obj_len >= 512) obj_len = 511;
+                        char file_obj[512];
+                        memcpy(file_obj, obj_start, obj_len);
+                        file_obj[obj_len] = '\0';
+                        
+                        // Parse the file object
+                        char filename[MAX_FILENAME] = {0};
+                        char owner[MAX_USERNAME] = {0};
+                        char last_accessed[64] = {0};
+                        int words = 0;
+                        int chars = 0;
+                        
+                        parse_json_string(file_obj, "filename", filename, sizeof(filename));
+                        parse_json_string(file_obj, "owner", owner, sizeof(owner));
+                        parse_json_string(file_obj, "last_accessed", last_accessed, sizeof(last_accessed));
+                        words = parse_json_int(file_obj, "words");
+                        chars = parse_json_int(file_obj, "chars");
+                        
+                        // Print the row
+                        if (strlen(filename) > 0) {
+                            printf("| %-10s | %5d | %5d | %-16s | %-5s |\n",
+                                   filename, words, chars, last_accessed, owner);
                         }
-
-                        access_pos = entry_end + 1;
+                        
+                        cursor = obj_end; // Move to the next object
+                    } else {
+                        cursor++;
                     }
                 }
             }
-
-            printf("--> Last Accessed: 2025-11-04 00:00:00 by %s\n", owner);
         }
         printf("---------------------------------------------------------\n");
     } else {
@@ -537,13 +549,22 @@ void handle_info(const char *filename) {
         } else {
             char fname[MAX_FILENAME] = {0};
             char owner[MAX_USERNAME] = {0};
+            char created[64] = {0};
+            char modified[64] = {0};
+            char accessed[64] = {0};
+            char accessed_by[MAX_USERNAME] = {0};
+            
             parse_json_string(response, "filename", fname, sizeof(fname));
             parse_json_string(response, "owner", owner, sizeof(owner));
+            parse_json_string(response, "created_at", created, sizeof(created));
+            parse_json_string(response, "last_modified", modified, sizeof(modified));
+            parse_json_string(response, "last_accessed", accessed, sizeof(accessed));
+            parse_json_string(response, "last_accessed_by", accessed_by, sizeof(accessed_by));
 
             printf("--> File: %s\n", fname);
             printf("--> Owner: %s\n", owner);
-            printf("--> Created: 2025-11-04 00:00:00\n");
-            printf("--> Last Modified: 2025-11-04 00:00:00\n");
+            printf("--> Created: %s\n", strlen(created) > 0 ? created : "N/A");
+            printf("--> Last Modified: %s\n", strlen(modified) > 0 ? modified : "N/A");
             printf("--> Size: 0 bytes\n");
             printf("--> Access:\n");
             printf("    %s (RW)\n", owner);
@@ -593,7 +614,9 @@ void handle_info(const char *filename) {
                 }
             }
 
-            printf("--> Last Accessed: 2025-11-04 00:00:00 by %s\n", owner);
+            printf("--> Last Accessed: %s by %s\n", 
+                   strlen(accessed) > 0 ? accessed : "N/A",
+                   strlen(accessed_by) > 0 ? accessed_by : owner);
         }
         free(response);
     }
