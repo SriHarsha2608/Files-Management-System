@@ -213,6 +213,7 @@ All responses contain at least:
 { "status": "ERR", "reason": "FILE_NOT_FOUND" }
 { "status": "ERR", "reason": "UNAUTHORIZED" }
 { "status": "ERR", "reason": "LOCKED" }
+{ "status": "ERR", "reason": "SENTENCE LOCKED" }
 { "status": "ERR", "reason": "INVALID_INDEX" }
 { "status": "ERR", "reason": "ALREADY_EXISTS" }
 { "status": "ERR", "reason": "SS_DOWN" }

@@ -1,0 +1,21 @@
+[2025-11-06 05:21:23] [INFO] IP=127.0.0.1 PORT=9000 USER=system MSG=Name Server started
+[2025-11-06 05:21:29] [INFO] IP=127.0.0.1 PORT=44332 USER=register_ss MSG=Received command
+[2025-11-06 05:21:29] [INFO] IP=127.0.0.1 PORT=9100 USER=SS MSG=Storage Server registered: 127.0.0.1:9100
+[2025-11-06 05:21:45] [INFO] IP=127.0.0.1 PORT=33084 USER=register_client MSG=Received command
+[2025-11-06 05:21:45] [INFO] IP=127.0.0.1 PORT=0 USER=parth MSG=Client registered: parth
+[2025-11-06 05:21:54] [INFO] IP=127.0.0.1 PORT=35104 USER=CREATE MSG=Received command
+[2025-11-06 05:21:54] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=File created: yes.txt by parth
+[2025-11-06 05:21:59] [INFO] IP=127.0.0.1 PORT=35114 USER=register_client MSG=Received command
+[2025-11-06 05:21:59] [INFO] IP=127.0.0.1 PORT=0 USER=user MSG=Client registered: user
+[2025-11-06 05:23:28] [INFO] IP=127.0.0.1 PORT=35300 USER=ADDACCESS MSG=Received command
+[2025-11-06 05:23:28] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=Access added: W to user for yes.txt
+[2025-11-06 05:23:31] [INFO] IP=127.0.0.1 PORT=33878 USER=INFO MSG=Received command
+[2025-11-06 05:23:31] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=INFO command executed
+[2025-11-06 05:23:38] [INFO] IP=127.0.0.1 PORT=33890 USER=WRITE MSG=Received command
+[2025-11-06 05:23:38] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=WRITE operation: yes.txt by parth
+[2025-11-06 05:23:45] [INFO] IP=127.0.0.1 PORT=49564 USER=WRITE MSG=Received command
+[2025-11-06 05:23:45] [INFO] IP=0.0.0.0 PORT=0 USER=user MSG=WRITE operation: yes.txt by user
+[2025-11-06 05:23:58] [INFO] IP=127.0.0.1 PORT=41954 USER=WRITE MSG=Received command
+[2025-11-06 05:23:58] [INFO] IP=0.0.0.0 PORT=0 USER=user MSG=WRITE operation: yes.txt by user
+[2025-11-06 05:24:01] [INFO] IP=127.0.0.1 PORT=50928 USER=WRITE MSG=Received command
+[2025-11-06 05:24:01] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=WRITE operation: yes.txt by parth

@@ -3,6 +3,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <arpa/inet.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <errno.h>
 #include <ctype.h>
@@ -42,6 +43,7 @@ typedef struct {
 } WriteSession;
 
 static SentenceLock g_sentence_locks[MAX_LOCKS];
+static pthread_mutex_t g_lock_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static void send_error(int client, const char *reason);
 static void send_ok_message(int client, const char *msg);
@@ -188,13 +190,18 @@ static int json_get_int(const char *json, const char *key, int *out) {
 }
 
 static int acquire_sentence_lock(const char *filename, int sentence_index, int owner_fd) {
+    int result = -1;
+
+    pthread_mutex_lock(&g_lock_mutex);
+
     for (int i = 0; i < MAX_LOCKS; i++) {
         SentenceLock *lock = &g_sentence_locks[i];
         if (lock->active && lock->sentence_index == sentence_index && strcmp(lock->filename, filename) == 0) {
             if (lock->owner_fd == owner_fd) {
-                return i;
+                result = i;
             }
-            return -1;
+            pthread_mutex_unlock(&g_lock_mutex);
+            return result;
         }
     }
 
@@ -206,26 +213,37 @@ static int acquire_sentence_lock(const char *filename, int sentence_index, int o
             lock->owner_fd = owner_fd;
             strncpy(lock->filename, filename, sizeof(lock->filename) - 1);
             lock->filename[sizeof(lock->filename) - 1] = '\0';
-            return i;
+            result = i;
+            break;
         }
     }
-    return -1;
+
+    pthread_mutex_unlock(&g_lock_mutex);
+    return result;
 }
 
 static void release_sentence_lock_slot(int slot) {
     if (slot < 0 || slot >= MAX_LOCKS) return;
+
+    pthread_mutex_lock(&g_lock_mutex);
     g_sentence_locks[slot].active = false;
     g_sentence_locks[slot].filename[0] = '\0';
     g_sentence_locks[slot].sentence_index = 0;
     g_sentence_locks[slot].owner_fd = -1;
+    pthread_mutex_unlock(&g_lock_mutex);
 }
 
 static void release_sentence_locks_for_owner(int owner_fd) {
+    pthread_mutex_lock(&g_lock_mutex);
     for (int i = 0; i < MAX_LOCKS; i++) {
         if (g_sentence_locks[i].active && g_sentence_locks[i].owner_fd == owner_fd) {
-            release_sentence_lock_slot(i);
+            g_sentence_locks[i].active = false;
+            g_sentence_locks[i].filename[0] = '\0';
+            g_sentence_locks[i].sentence_index = 0;
+            g_sentence_locks[i].owner_fd = -1;
         }
     }
+    pthread_mutex_unlock(&g_lock_mutex);
 }
 
 static void free_string_array(char **arr, int count) {
@@ -633,12 +651,17 @@ static void register_with_nm(void) {
 }
 
 static bool file_has_active_lock(const char *filename) {
+    bool locked = false;
+
+    pthread_mutex_lock(&g_lock_mutex);
     for (int i = 0; i < MAX_LOCKS; i++) {
         if (g_sentence_locks[i].active && strcmp(g_sentence_locks[i].filename, filename) == 0) {
-            return true;
+            locked = true;
+            break;
         }
     }
-    return false;
+    pthread_mutex_unlock(&g_lock_mutex);
+    return locked;
 }
 
 static void handle_write_begin(int client, const char *filename, int sentence_index, WriteSession *session) {
@@ -653,7 +676,7 @@ static void handle_write_begin(int client, const char *filename, int sentence_in
     }
 
     if (session->active) {
-        send_error(client, "LOCKED");
+        send_error(client, "SENTENCE LOCKED");
         return;
     }
 
@@ -700,7 +723,7 @@ static void handle_write_begin(int client, const char *filename, int sentence_in
     if (slot < 0) {
         free_string_array(sentences, sentence_count);
         free(content);
-        send_error(client, "LOCKED");
+        send_error(client, "SENTENCE LOCKED");
         return;
     }
 
@@ -1122,6 +1145,16 @@ void handle_client(int client_sock) {
 }
 
 
+static void *client_thread(void *arg) {
+    int client_sock = *(int *)arg;
+    free(arg);
+
+    handle_client(client_sock);
+    close(client_sock);
+    return NULL;
+}
+
+
 int main() {
     ensure_directories();
 
@@ -1145,8 +1178,24 @@ int main() {
     while(1) {
         addr_size = sizeof(client_addr);
         client_sock = accept(server_sock, (struct sockaddr*)&client_addr, &addr_size);
-        handle_client(client_sock);
-        close(client_sock);
+        if (client_sock < 0) {
+            continue;
+        }
+
+        int *arg = malloc(sizeof(int));
+        if (!arg) {
+            close(client_sock);
+            continue;
+        }
+        *arg = client_sock;
+
+        pthread_t tid;
+        if (pthread_create(&tid, NULL, client_thread, arg) != 0) {
+            free(arg);
+            close(client_sock);
+            continue;
+        }
+        pthread_detach(tid);
     }
 
     return 0;
