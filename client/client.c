@@ -3,6 +3,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <ctype.h>
@@ -38,42 +39,38 @@ void print_help();
 void print_view_response(const char *response, const char *flags);
 
 int main() {
-    printf("=== LangOS Document Collaboration Client ===\n\n");
-    
-    // Get username
-    printf("Enter your username: ");
-    fgets(current_username, sizeof(current_username), stdin);
+    printf("Enter username: ");
+    if (!fgets(current_username, sizeof(current_username), stdin)) {
+        fprintf(stderr, "Failed to read username\n");
+        return 1;
+    }
     current_username[strcspn(current_username, "\n")] = 0;
-    
     if (strlen(current_username) == 0) {
         fprintf(stderr, "Username cannot be empty\n");
         return 1;
     }
-    
-    // Register with Name Server
+
     int nm_fd = connect_to_nm();
     if (nm_fd < 0) {
-        fprintf(stderr, "Failed to connect to Name Server\n");
+        fprintf(stderr, "Error: Could not connect to Name Server\n");
         return 1;
     }
-    
-    // Get local IP address from the socket
-    struct sockaddr_in local_addr;
+
+    struct sockaddr_in local_addr = {0};
     socklen_t addr_len = sizeof(local_addr);
     char client_ip[INET_ADDRSTRLEN] = "127.0.0.1";
-    
-    if (getsockname(nm_fd, (struct sockaddr*)&local_addr, &addr_len) == 0) {
+    if (getsockname(nm_fd, (struct sockaddr *)&local_addr, &addr_len) == 0) {
         inet_ntop(AF_INET, &local_addr.sin_addr, client_ip, INET_ADDRSTRLEN);
     }
-    
+
     char register_msg[512];
     snprintf(register_msg, sizeof(register_msg),
              "{\"cmd\":\"register_client\",\"username\":\"%s\",\"ip\":\"%s\",\"nm_port\":%d,\"ss_port\":%d}",
              current_username, client_ip, NM_PORT, NM_PORT + 100);
-    
+
     send_message(nm_fd, register_msg);
     char *response = receive_message(nm_fd);
-    
+
     if (response && strstr(response, "\"status\":\"OK\"")) {
         printf("Successfully registered as '%s'\n\n", current_username);
     } else {
@@ -82,25 +79,27 @@ int main() {
         close(nm_fd);
         return 1;
     }
-    
+
     if (response) free(response);
     close(nm_fd);
-    
-    // Command loop
+
     printf("Type 'help' for available commands\n\n");
-    
+
     char input[1024];
     while (1) {
         printf("%s> ", current_username);
-        if (!fgets(input, sizeof(input), stdin)) break;
-        
+        if (!fgets(input, sizeof(input), stdin)) {
+            break;
+        }
+
         input[strcspn(input, "\n")] = 0;
-        if (strlen(input) == 0) continue;
-        
-        // Parse command
+        if (strlen(input) == 0) {
+            continue;
+        }
+
         char cmd[64] = {0};
         sscanf(input, "%s", cmd);
-        
+
         if (strcmp(cmd, "help") == 0) {
             print_help();
         } else if (strcmp(cmd, "VIEW") == 0) {
@@ -124,7 +123,9 @@ int main() {
                 printf("Usage: INFO <filename>\n");
             }
         } else if (strcmp(cmd, "ADDACCESS") == 0) {
-            char mode_flag[4], filename[MAX_FILENAME], target[MAX_USERNAME];
+            char mode_flag[4];
+            char filename[MAX_FILENAME];
+            char target[MAX_USERNAME];
             if (sscanf(input, "ADDACCESS %s %s %s", mode_flag, filename, target) == 3) {
                 char mode[3] = {0};
                 if (strcmp(mode_flag, "-R") == 0) {
@@ -140,7 +141,8 @@ int main() {
                 printf("Usage: ADDACCESS -R/-W <filename> <username>\n");
             }
         } else if (strcmp(cmd, "REMACCESS") == 0) {
-            char filename[MAX_FILENAME], target[MAX_USERNAME];
+            char filename[MAX_FILENAME];
+            char target[MAX_USERNAME];
             if (sscanf(input, "REMACCESS %s %s", filename, target) == 2) {
                 handle_remaccess(filename, target);
             } else {
@@ -155,7 +157,7 @@ int main() {
             }
         } else if (strcmp(cmd, "WRITE") == 0) {
             char filename[MAX_FILENAME];
-            int sentence_index;
+            int sentence_index = 0;
             if (sscanf(input, "WRITE %s %d", filename, &sentence_index) == 2) {
                 handle_write(filename, sentence_index);
             } else {
@@ -196,7 +198,7 @@ int main() {
             printf("Unknown command. Type 'help' for available commands.\n");
         }
     }
-    
+
     return 0;
 }
 
@@ -840,11 +842,49 @@ void handle_write(const char *filename, int sentence_index) {
         // Parse word_index and content
         int word_index;
         char content[512];
-        if (sscanf(input, "%d %[^\n]", &word_index, content) == 2) {
+        char index_token[32];
+        if (sscanf(input, "%31s %[^\\n]", index_token, content) == 2) {
+            int replace_word = 0;
+            size_t token_len = strlen(index_token);
+            if (token_len > 0 && index_token[token_len - 1] == '!') {
+                replace_word = 1;
+                index_token[token_len - 1] = '\0';
+                token_len--;
+            }
+
+            if (token_len == 0) {
+                printf("Invalid index.\n");
+                printf("Client: ");
+                continue;
+            }
+
+            int valid_index = 1;
+            for (size_t i = 0; i < token_len; i++) {
+                if (!isdigit((unsigned char)index_token[i])) {
+                    valid_index = 0;
+                    break;
+                }
+            }
+
+            if (!valid_index) {
+                printf("Invalid index.\n");
+                printf("Client: ");
+                continue;
+            }
+
+            word_index = atoi(index_token);
+
             char update[1024];
-            snprintf(update, sizeof(update),
-                     "{\"cmd\":\"UPDATE\",\"word_index\":%d,\"content\":\"%s\"}",
-                     word_index, content);
+            if (replace_word) {
+                snprintf(update, sizeof(update),
+                         "{\"cmd\":\"UPDATE\",\"word_index\":%d,\"content\":\"%s\",\"mode\":\"replace\"}",
+                         word_index, content);
+            } else {
+                snprintf(update, sizeof(update),
+                         "{\"cmd\":\"UPDATE\",\"word_index\":%d,\"content\":\"%s\"}",
+                         word_index, content);
+            }
+
             send_message(ss_fd, update);
             ss_response = receive_message(ss_fd);
             if (ss_response) {
@@ -860,6 +900,8 @@ void handle_write(const char *filename, int sentence_index) {
                 printf("Update Failed: No response from server\n");
                 break;
             }
+        } else {
+            printf("Invalid input. Use '<index>[!] <words>'.\n");
         }
         
         printf("Client: ");

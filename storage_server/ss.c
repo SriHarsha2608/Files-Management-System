@@ -494,15 +494,15 @@ static int split_sentence_into_words(const char *sentence, char ***out_words, in
 
     size_t len = strlen(sentence);
     char punct = 0;
-    if (len > 0 && (sentence[len - 1] == '.' || sentence[len - 1] == '!' || sentence[len - 1] == '?')) {
-        punct = sentence[len - 1];
-        len--;
+    if (len > 0) {
+        char last = sentence[len - 1];
+        if (last == '.' || last == '!' || last == '?') {
+            punct = last;
+        }
     }
 
-    char *copy = malloc(len + 1);
+    char *copy = strdup(sentence);
     if (!copy) return 0;
-    memcpy(copy, sentence, len);
-    copy[len] = '\0';
 
     int capacity = 8;
     int count = 0;
@@ -516,10 +516,12 @@ static int split_sentence_into_words(const char *sentence, char ***out_words, in
     while (*token) {
         token = (char *)skip_spaces(token);
         if (!*token) break;
+
         char *end = token;
         while (*end && !isspace((unsigned char)*end)) {
             end++;
         }
+
         size_t wlen = (size_t)(end - token);
         char *word = malloc(wlen + 1);
         if (!word) {
@@ -529,6 +531,7 @@ static int split_sentence_into_words(const char *sentence, char ***out_words, in
         }
         memcpy(word, token, wlen);
         word[wlen] = '\0';
+
         if (count == capacity) {
             capacity *= 2;
             char **tmp = realloc(words, sizeof(char *) * capacity);
@@ -540,6 +543,7 @@ static int split_sentence_into_words(const char *sentence, char ***out_words, in
             }
             words = tmp;
         }
+
         words[count++] = word;
         token = end;
     }
@@ -558,7 +562,23 @@ static char *join_words(char **words, int word_count, char punctuation) {
         total += strlen(words[i]);
         if (i != word_count - 1) total += 1;
     }
-    if (punctuation) total += 1;
+
+    int append_punct = 0;
+    if (punctuation) {
+        if (word_count == 0) {
+            append_punct = 1;
+        } else {
+            char *last = words[word_count - 1];
+            size_t len = strlen(last);
+            if (len == 0 || last[len - 1] != punctuation) {
+                append_punct = 1;
+            }
+        }
+    }
+
+    if (append_punct) {
+        total += 1;
+    }
 
     char *sentence = malloc(total + 1);
     if (!sentence) return NULL;
@@ -568,11 +588,13 @@ static char *join_words(char **words, int word_count, char punctuation) {
         strcat(sentence, words[i]);
         if (i != word_count - 1) strcat(sentence, " ");
     }
-    if (punctuation) {
+
+    if (append_punct) {
         size_t len = strlen(sentence);
         sentence[len] = punctuation;
         sentence[len + 1] = '\0';
     }
+
     return sentence;
 }
 
@@ -614,17 +636,8 @@ static void refresh_trailing_punctuation(WriteSession *session) {
         char ch = last[len - 1];
         if (ch == '.' || ch == '!' || ch == '?') {
             session->trailing_punct = ch;
-            last[len - 1] = '\0';
-
-            if (len - 1 == 0) {
-                free(last);
-                session->words[session->word_count - 1] = NULL;
-                session->word_count--;
-                continue;
-            }
-        } else {
-            break;
         }
+        break;
     }
 }
 
@@ -1029,7 +1042,7 @@ static void handle_write_begin(int client, const char *filename, int sentence_in
     send_ok_message(client, "LOCKED");
 }
 
-static void handle_update(int client, int word_index, const char *content, WriteSession *session) {
+static void handle_update(int client, int word_index, const char *content, WriteSession *session, int replace_word) {
     if (!session || !session->active) {
         send_error(client, "NO_ACTIVE_WRITE");
         return;
@@ -1040,9 +1053,16 @@ static void handle_update(int client, int word_index, const char *content, Write
         return;
     }
 
-    if (word_index > session->word_count) {
-        send_error(client, "INVALID_INDEX");
-        return;
+    if (replace_word) {
+        if (word_index >= session->word_count) {
+            send_error(client, "INVALID_INDEX");
+            return;
+        }
+    } else {
+        if (word_index > session->word_count) {
+            send_error(client, "INVALID_INDEX");
+            return;
+        }
     }
 
     if (!content) content = "";
@@ -1052,11 +1072,13 @@ static void handle_update(int client, int word_index, const char *content, Write
         return;
     }
 
-    int updated_index = word_index;
-
-    if (word_index == session->word_count) {
+    if (replace_word) {
+        free(session->words[word_index]);
+        session->words[word_index] = replacement;
+    } else {
+        int target_count = session->word_count + 1;
         int new_capacity = session->word_capacity > 0 ? session->word_capacity : 4;
-        while (session->word_count >= new_capacity) {
+        while (target_count > new_capacity) {
             new_capacity *= 2;
         }
         if (new_capacity != session->word_capacity) {
@@ -1069,16 +1091,19 @@ static void handle_update(int client, int word_index, const char *content, Write
             session->words = tmp;
             session->word_capacity = new_capacity;
         }
-        session->words[session->word_count++] = replacement;
-        updated_index = session->word_count - 1;
-    } else {
-        free(session->words[word_index]);
-        session->words[word_index] = replacement;
+
+        if (word_index == session->word_count) {
+            session->words[session->word_count++] = replacement;
+        } else {
+            memmove(&session->words[word_index + 1],
+                    &session->words[word_index],
+                    sizeof(char *) * (session->word_count - word_index));
+            session->words[word_index] = replacement;
+            session->word_count++;
+        }
     }
 
-    if (session->word_count > 0 && updated_index >= session->word_count - 1) {
-        refresh_trailing_punctuation(session);
-    }
+    refresh_trailing_punctuation(session);
 
     session->dirty = true;
     send_ok_message(client, "UPDATED");
@@ -1439,7 +1464,14 @@ static void parse_and_handle(int client, char *buf, WriteSession *session) {
             send_error(client, "BAD_REQUEST");
             return;
         }
-        handle_update(client, word_index, content, session);
+        char mode[16] = {0};
+        int replace_word = 0;
+        if (json_get_string(buf, "mode", mode, sizeof(mode))) {
+            if (strcmp(mode, "replace") == 0) {
+                replace_word = 1;
+            }
+        }
+        handle_update(client, word_index, content, session, replace_word);
         return;
     }
 

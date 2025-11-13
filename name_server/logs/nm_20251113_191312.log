@@ -1,0 +1,37 @@
+[2025-11-13 19:13:12] [INFO] IP=127.0.0.1 PORT=9000 USER=system MSG=Name Server started
+[2025-11-13 19:13:18] [INFO] IP=127.0.0.1 PORT=43780 USER=register_ss MSG=Received command
+[2025-11-13 19:13:18] [INFO] IP=127.0.0.1 PORT=9100 USER=SS MSG=Storage Server registered: 127.0.0.1:9100
+[2025-11-13 19:24:13] [INFO] IP=127.0.0.1 PORT=48628 USER=register_client MSG=Received command
+[2025-11-13 19:24:13] [INFO] IP=127.0.0.1 PORT=0 USER=parth MSG=Client registered: parth
+[2025-11-13 19:24:20] [INFO] IP=127.0.0.1 PORT=48640 USER=CREATE MSG=Received command
+[2025-11-13 19:24:20] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=File created: yes.txt by parth
+[2025-11-13 19:24:25] [INFO] IP=127.0.0.1 PORT=56598 USER=READ MSG=Received command
+[2025-11-13 19:24:25] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=READ operation: yes.txt by parth
+[2025-11-13 19:24:27] [INFO] IP=127.0.0.1 PORT=56612 USER=WRITE MSG=Received command
+[2025-11-13 19:24:27] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=WRITE operation: yes.txt by parth
+[2025-11-13 19:24:40] [INFO] IP=127.0.0.1 PORT=39294 USER=READ MSG=Received command
+[2025-11-13 19:24:40] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=READ operation: yes.txt by parth
+[2025-11-13 19:24:45] [INFO] IP=127.0.0.1 PORT=39302 USER=WRITE MSG=Received command
+[2025-11-13 19:24:45] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=WRITE operation: yes.txt by parth
+[2025-11-13 19:24:54] [INFO] IP=127.0.0.1 PORT=60228 USER=READ MSG=Received command
+[2025-11-13 19:24:54] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=READ operation: yes.txt by parth
+[2025-11-13 19:24:59] [INFO] IP=127.0.0.1 PORT=55014 USER=WRITE MSG=Received command
+[2025-11-13 19:24:59] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=WRITE operation: yes.txt by parth
+[2025-11-13 19:25:14] [INFO] IP=127.0.0.1 PORT=60430 USER=READ MSG=Received command
+[2025-11-13 19:25:14] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=READ operation: yes.txt by parth
+[2025-11-13 19:28:09] [INFO] IP=127.0.0.1 PORT=47710 USER=register_client MSG=Received command
+[2025-11-13 19:28:09] [INFO] IP=127.0.0.1 PORT=0 USER=user MSG=Client registered: user
+[2025-11-13 19:28:15] [INFO] IP=127.0.0.1 PORT=49176 USER=CREATE MSG=Received command
+[2025-11-13 19:28:15] [INFO] IP=0.0.0.0 PORT=0 USER=user MSG=File created: one.txt by user
+[2025-11-13 19:28:18] [INFO] IP=127.0.0.1 PORT=49186 USER=VIEW MSG=Received command
+[2025-11-13 19:28:18] [INFO] IP=0.0.0.0 PORT=0 USER=user MSG=VIEW command executed
+[2025-11-13 19:28:23] [INFO] IP=127.0.0.1 PORT=49192 USER=INFO MSG=Received command
+[2025-11-13 19:28:23] [INFO] IP=0.0.0.0 PORT=0 USER=user MSG=INFO command executed
+[2025-11-13 19:28:27] [INFO] IP=127.0.0.1 PORT=51356 USER=VIEW MSG=Received command
+[2025-11-13 19:28:27] [INFO] IP=0.0.0.0 PORT=0 USER=user MSG=VIEW command executed
+[2025-11-13 19:28:34] [INFO] IP=127.0.0.1 PORT=51370 USER=WRITE MSG=Received command
+[2025-11-13 19:28:34] [INFO] IP=0.0.0.0 PORT=0 USER=user MSG=WRITE operation: one.txt by user
+[2025-11-13 19:28:45] [INFO] IP=127.0.0.1 PORT=44228 USER=READ MSG=Received command
+[2025-11-13 19:28:45] [INFO] IP=0.0.0.0 PORT=0 USER=user MSG=READ operation: one.txt by user
+[2025-11-13 19:28:49] [INFO] IP=127.0.0.1 PORT=44242 USER=WRITE MSG=Received command
+[2025-11-13 19:28:49] [INFO] IP=0.0.0.0 PORT=0 USER=user MSG=WRITE operation: one.txt by user
