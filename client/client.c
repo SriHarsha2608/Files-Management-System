@@ -366,9 +366,9 @@ void print_view_response(const char *response, const char *flags) {
     
     if (show_details) {
         // Parse detailed view - iterate through the files array
-        printf("---------------------------------------------------------\n");
-        printf("|  Filename  | Words | Chars | Last Access Time | Owner |\n");
-        printf("|------------|-------|-------|------------------|-------|\n");
+    printf("-------------------------------------------------------------------------------\n");
+    printf("|  Filename  | Words | Chars | Bytes | Last Access Time    | Owner       |\n");
+    printf("|------------|-------|-------|-------|---------------------|-------------|\n");
         
         // Find the files array in the response
         const char *files_start = strstr(response, "\"files\":[");
@@ -414,17 +414,20 @@ void print_view_response(const char *response, const char *flags) {
                         char last_accessed[64] = {0};
                         int words = 0;
                         int chars = 0;
+                        int bytes = 0;
                         
                         parse_json_string(file_obj, "filename", filename, sizeof(filename));
                         parse_json_string(file_obj, "owner", owner, sizeof(owner));
                         parse_json_string(file_obj, "last_accessed", last_accessed, sizeof(last_accessed));
                         words = parse_json_int(file_obj, "words");
                         chars = parse_json_int(file_obj, "chars");
+                        bytes = parse_json_int(file_obj, "bytes");
                         
                         // Print the row
                         if (strlen(filename) > 0) {
-                            printf("| %-10s | %5d | %5d | %-16s | %-5s |\n",
-                                   filename, words, chars, last_accessed, owner);
+                const char *access_display = strlen(last_accessed) > 0 ? last_accessed : "N/A";
+                printf("| %-10.10s | %5d | %5d | %5d | %-19.19s | %-11.11s |\n",
+                    filename, words, chars, bytes, access_display, owner);
                         }
                         
                         cursor = obj_end; // Move to the next object
@@ -434,7 +437,7 @@ void print_view_response(const char *response, const char *flags) {
                 }
             }
         }
-        printf("---------------------------------------------------------\n");
+    printf("-------------------------------------------------------------------------------\n");
     } else {
         // Simple list
         const char *pos = strstr(response, "\"files\":[");
@@ -565,7 +568,13 @@ void handle_info(const char *filename) {
             printf("--> Owner: %s\n", owner);
             printf("--> Created: %s\n", strlen(created) > 0 ? created : "N/A");
             printf("--> Last Modified: %s\n", strlen(modified) > 0 ? modified : "N/A");
-            printf("--> Size: 0 bytes\n");
+            int stat_words = parse_json_int(response, "words");
+            int stat_chars = parse_json_int(response, "chars");
+            int stat_bytes = parse_json_int(response, "bytes");
+
+            printf("--> Words: %d\n", stat_words);
+            printf("--> Characters: %d\n", stat_chars);
+            printf("--> Size: %d bytes\n", stat_bytes);
             printf("--> Access:\n");
             printf("    %s (RW)\n", owner);
 
@@ -907,21 +916,93 @@ void handle_stream(const char *filename) {
              filename);
     
     send_message(ss_fd, ss_request);
-    
-    // Receive words one at a time
+
     char buffer[256];
+    char word[256];
+    size_t word_len = 0;
+    int stop_received = 0;
+    int server_error = 0;
+    int printed_words = 0;
+
     while (1) {
-        int bytes_read = recv(ss_fd, buffer, sizeof(buffer) - 1, 0);
-        if (bytes_read <= 0) break;
-        
-        buffer[bytes_read] = '\0';
-        
-        if (strstr(buffer, "STOP")) break;
-        
-        printf("%s ", buffer);
-        fflush(stdout);
+        int bytes_read = recv(ss_fd, buffer, sizeof(buffer), 0);
+        if (bytes_read <= 0) {
+            break;
+        }
+
+        for (int i = 0; i < bytes_read; i++) {
+            char ch = buffer[i];
+            if (ch == '\0' || ch == '\n') {
+                if (word_len == 0) {
+                    continue;
+                }
+
+                word[word_len] = '\0';
+                word_len = 0;
+
+                if (strcmp(word, "STOP") == 0) {
+                    stop_received = 1;
+                    break;
+                }
+
+                if (word[0] == '{') {
+                    if (strstr(word, "\"status\":\"ERR\"")) {
+                        char reason[128] = {0};
+                        parse_json_string(word, "reason", reason, sizeof(reason));
+                        if (strlen(reason) == 0) {
+                            strcpy(reason, "STREAM_FAILED");
+                        }
+                        printf("Error: %s\n", reason);
+                    }
+                    server_error = 1;
+                    break;
+                }
+
+                printf("%s ", word);
+                fflush(stdout);
+                printed_words = 1;
+            } else if ((unsigned char)ch >= 32 || ch == '\t') {
+                if (word_len < sizeof(word) - 1) {
+                    word[word_len++] = ch;
+                }
+            }
+        }
+
+        if (stop_received || server_error) {
+            break;
+        }
     }
-    printf("\n");
+
+    if (!server_error && !stop_received && word_len > 0) {
+        word[word_len] = '\0';
+        if (strcmp(word, "STOP") == 0) {
+            stop_received = 1;
+        } else if (word[0] == '{' && strstr(word, "\"status\":\"ERR\"")) {
+            char reason[128] = {0};
+            parse_json_string(word, "reason", reason, sizeof(reason));
+            if (strlen(reason) == 0) {
+                strcpy(reason, "STREAM_FAILED");
+            }
+            printf("Error: %s\n", reason);
+            server_error = 1;
+        } else if (word[0] != '\0') {
+            printf("%s ", word);
+            fflush(stdout);
+            printed_words = 1;
+        }
+    }
+
+    if (!server_error) {
+        if (stop_received) {
+            printf("\n");
+        } else {
+            if (printed_words) {
+                printf("\n");
+            }
+            printf("Error: storage server disconnected mid-stream.\n");
+        }
+    }
+
     
     close(ss_fd);
 }
@@ -1029,9 +1110,6 @@ void handle_exec(const char *filename) {
     char *response = receive_message(nm_fd);
     
     if (response) {
-        // Debug: show raw response
-        printf("DEBUG: Raw JSON: %s\n", response);
-        
         if (strstr(response, "\"status\":\"ERR\"")) {
             char reason[128] = {0};
             parse_json_string(response, "reason", reason, sizeof(reason));
@@ -1039,9 +1117,6 @@ void handle_exec(const char *filename) {
         } else {
             char output[BUFFER_SIZE] = {0};
             parse_json_string(response, "output", output, sizeof(output));
-            
-            // Debug: show extracted output
-            printf("DEBUG: Extracted output: [%s]\n", output);
             
             // Unescape newlines for proper display
             char unescaped[BUFFER_SIZE];

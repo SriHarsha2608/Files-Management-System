@@ -5,9 +5,12 @@
 #include <arpa/inet.h>
 #include <pthread.h>
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <dirent.h>
 #include <errno.h>
 #include <ctype.h>
 #include <stdbool.h>
+#include <time.h>
 
 #define DATA_DIR "./data/"
 #define SNAP_DIR "./snapshots/"
@@ -16,6 +19,7 @@
 #define MAX_FILENAME 256
 #define MAX_MSG 4096
 #define MAX_LOCKS 128
+#define MAX_USERNAME 64
 
 int CLIENT_PORT = 9100;
 
@@ -32,6 +36,9 @@ typedef struct {
     int lock_slot;
     char filename[MAX_FILENAME];
     int sentence_index;
+    int original_sentence_index;
+    bool append_mode;
+    char username[MAX_USERNAME];
     char **sentences;
     int sentence_count;
     char **words;
@@ -42,8 +49,24 @@ typedef struct {
     bool dirty;
 } WriteSession;
 
+typedef struct {
+    int socket_fd;
+    struct sockaddr_in addr;
+} ClientThreadArg;
+
 static SentenceLock g_sentence_locks[MAX_LOCKS];
 static pthread_mutex_t g_lock_mutex = PTHREAD_MUTEX_INITIALIZER;
+static FILE *g_log_file = NULL;
+static pthread_mutex_t g_log_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+typedef struct {
+    char ip[INET_ADDRSTRLEN];
+    int port;
+    char username[MAX_USERNAME];
+    char cmd[32];
+} ClientLogContext;
+
+static __thread ClientLogContext g_log_ctx;
 
 static void send_error(int client, const char *reason);
 static void send_ok_message(int client, const char *msg);
@@ -64,6 +87,11 @@ static int save_file_atomic(const char *filename, const char *content);
 static bool file_has_active_lock(const char *filename);
 static void register_with_nm(void);
 static void handle_create_file(int client, const char *filename, const char *initial_content);
+static void init_logging(void);
+static void log_event(const char *level, const char *ip, int port, const char *username, const char *cmd, const char *payload);
+static char *build_files_manifest(void);
+static void refresh_trailing_punctuation(WriteSession *session);
+static int find_sentence_index_with_hint(char **sentences, int count, const char *target, int hint_index);
 
 void ensure_directories() {
     mkdir(DATA_DIR, 0777);
@@ -82,6 +110,136 @@ int file_exists(const char *path) {
     return access(path, F_OK) == 0;
 }
 
+static int append_sentence(char ***arr, int *count, int *capacity, const char *src) {
+    if (!arr || !count || !capacity) return 0;
+    if (*count >= *capacity) {
+        int new_capacity = (*capacity == 0) ? 4 : (*capacity * 2);
+        char **tmp = (char **)realloc(*arr, sizeof(char *) * new_capacity);
+        if (!tmp) {
+            return 0;
+        }
+        *arr = tmp;
+        *capacity = new_capacity;
+    }
+
+    (*arr)[*count] = strdup(src ? src : "");
+    if (!(*arr)[*count]) {
+        return 0;
+    }
+    (*count)++;
+    return 1;
+}
+
+static void init_logging(void) {
+    pthread_mutex_lock(&g_log_mutex);
+    if (g_log_file) {
+        pthread_mutex_unlock(&g_log_mutex);
+        return;
+    }
+
+    mkdir("logs", 0755);
+
+    time_t now = time(NULL);
+    struct tm *tm_info = localtime(&now);
+    char filename[256];
+    if (tm_info) {
+        strftime(filename, sizeof(filename), "logs/ss_%Y%m%d_%H%M%S.log", tm_info);
+    } else {
+        snprintf(filename, sizeof(filename), "logs/ss.log");
+    }
+
+    g_log_file = fopen(filename, "a");
+    if (!g_log_file) {
+        pthread_mutex_unlock(&g_log_mutex);
+        return;
+    }
+
+    setvbuf(g_log_file, NULL, _IONBF, 0);
+    pthread_mutex_unlock(&g_log_mutex);
+}
+
+static void log_event(const char *level, const char *ip, int port, const char *username, const char *cmd, const char *payload) {
+    if (!g_log_file) {
+        return;
+    }
+
+    pthread_mutex_lock(&g_log_mutex);
+    time_t now = time(NULL);
+    char timestamp[64];
+    struct tm *tm_info = localtime(&now);
+    if (tm_info) {
+        strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", tm_info);
+    } else {
+        strcpy(timestamp, "unknown");
+    }
+
+    fprintf(g_log_file, "[%s] [%s] IP=%s PORT=%d USER=%s CMD=%s MSG=%s\n",
+            timestamp,
+            level ? level : "INFO",
+            ip ? ip : "-",
+            port,
+            (username && *username) ? username : "-",
+            (cmd && *cmd) ? cmd : "-",
+            payload ? payload : "-");
+    pthread_mutex_unlock(&g_log_mutex);
+}
+
+static char *build_files_manifest(void) {
+    DIR *dir = opendir(DATA_DIR);
+    if (!dir) {
+        return strdup("[]");
+    }
+
+    size_t capacity = 256;
+    char *buffer = (char *)malloc(capacity);
+    if (!buffer) {
+        closedir(dir);
+        return strdup("[]");
+    }
+    buffer[0] = '\0';
+    strcat(buffer, "[");
+
+    struct dirent *entry;
+    int first = 1;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+
+        char path[512];
+        snprintf(path, sizeof(path), "%s%s", DATA_DIR, entry->d_name);
+        struct stat st;
+        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+            continue;
+        }
+
+        size_t needed = strlen(buffer) + strlen(entry->d_name) + 5;
+        if (needed >= capacity) {
+            capacity *= 2;
+            char *tmp = (char *)realloc(buffer, capacity);
+            if (!tmp) {
+                free(buffer);
+                closedir(dir);
+                return strdup("[]");
+            }
+            buffer = tmp;
+        }
+
+        if (!first) {
+            strcat(buffer, ",");
+        }
+        first = 0;
+
+        strcat(buffer, "\"");
+        strcat(buffer, entry->d_name);
+        strcat(buffer, "\"");
+    }
+
+    strcat(buffer, "]");
+    closedir(dir);
+    return buffer;
+}
+
 void send_json(int client, const char* json)
 {
     char msg[MAX_MSG];
@@ -91,6 +249,7 @@ void send_json(int client, const char* json)
         ssize_t w=write(client, msg, n);
         (void)w;
     }
+    log_event("RESPONSE", g_log_ctx.ip, g_log_ctx.port, g_log_ctx.username, g_log_ctx.cmd, json);
 }
 
 static void send_error(int client, const char *reason) {
@@ -116,6 +275,13 @@ static void send_plain_line(int client, const char *line, size_t len) {
     }
     if (len > 0) {
         write(client, line, len);
+        char preview[128];
+        size_t copy_len = len < (sizeof(preview) - 1) ? len : (sizeof(preview) - 1);
+        memcpy(preview, line, copy_len);
+        preview[copy_len] = '\0';
+        log_event("RESPONSE", g_log_ctx.ip, g_log_ctx.port, g_log_ctx.username, g_log_ctx.cmd, preview);
+    } else {
+        log_event("RESPONSE", g_log_ctx.ip, g_log_ctx.port, g_log_ctx.username, g_log_ctx.cmd, "");
     }
     write(client, "", 1);
 }
@@ -426,6 +592,73 @@ static char *join_sentences(char **sentences, int count) {
     return result;
 }
 
+static void refresh_trailing_punctuation(WriteSession *session) {
+    if (!session) return;
+
+    session->trailing_punct = 0;
+    while (session->word_count > 0) {
+        char *last = session->words[session->word_count - 1];
+        if (!last) {
+            session->word_count--;
+            continue;
+        }
+
+        size_t len = strlen(last);
+        if (len == 0) {
+            free(last);
+            session->words[session->word_count - 1] = NULL;
+            session->word_count--;
+            continue;
+        }
+
+        char ch = last[len - 1];
+        if (ch == '.' || ch == '!' || ch == '?') {
+            session->trailing_punct = ch;
+            last[len - 1] = '\0';
+
+            if (len - 1 == 0) {
+                free(last);
+                session->words[session->word_count - 1] = NULL;
+                session->word_count--;
+                continue;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+static int find_sentence_index_with_hint(char **sentences, int count, const char *target, int hint_index) {
+    if (!sentences || !target || *target == '\0') {
+        return -1;
+    }
+
+    if (hint_index >= 0 && hint_index < count && strcmp(sentences[hint_index], target) == 0) {
+        return hint_index;
+    }
+
+    if (hint_index < 0 || hint_index >= count) {
+        for (int i = 0; i < count; i++) {
+            if (strcmp(sentences[i], target) == 0) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    for (int offset = 1; offset < count; offset++) {
+        int forward = hint_index + offset;
+        if (forward < count && strcmp(sentences[forward], target) == 0) {
+            return forward;
+        }
+        int backward = hint_index - offset;
+        if (backward >= 0 && strcmp(sentences[backward], target) == 0) {
+            return backward;
+        }
+    }
+    return -1;
+}
+
 static void session_reset(WriteSession *session) {
     if (!session) return;
     if (session->lock_slot >= 0) {
@@ -437,6 +670,7 @@ static void session_reset(WriteSession *session) {
     memset(session, 0, sizeof(*session));
     session->lock_slot = -1;
     session->owner_fd = -1;
+    session->original_sentence_index = -1;
 }
 
 static int save_file_atomic(const char *filename, const char *content) {
@@ -628,23 +862,47 @@ static void register_with_nm(void) {
         return;
     }
 
-    char msg[256];
-    int n = snprintf(msg, sizeof(msg),
-                     "{ \"cmd\":\"register_ss\", \"ip\":\"%s\", \"nm_port\":%d, \"client_port\":%d }\n",
-                     NM_IP, NM_PORT, CLIENT_PORT);
+    char *files_json = build_files_manifest();
+    if (!files_json) {
+        files_json = strdup("[]");
+    }
+
+    size_t payload_len = strlen(files_json) + 200;
+    char *msg = (char *)malloc(payload_len);
+    if (!msg) {
+        free(files_json);
+        close(sock);
+        return;
+    }
+
+    int n = snprintf(msg, payload_len,
+                     "{ \"cmd\":\"register_ss\", \"ip\":\"%s\", \"nm_port\":%d, \"client_port\":%d, \"files\":%s }\n",
+                     NM_IP, NM_PORT, CLIENT_PORT, files_json);
+    free(files_json);
+
     if (n > 0) {
+        char preview[256];
+        size_t copy_len = (size_t)n < sizeof(preview) - 1 ? (size_t)n : sizeof(preview) - 1;
+        memcpy(preview, msg, copy_len);
+        preview[copy_len] = '\0';
+        char *newline = strchr(preview, '\n');
+        if (newline) *newline = '\0';
+        log_event("REQUEST", "127.0.0.1", NM_PORT, "-", "REGISTER_SS", preview);
         if (write(sock, msg, (size_t)n) < 0) {
             perror("[SS] register send");
+            free(msg);
             close(sock);
             return;
         }
     }
+    free(msg);
 
     char buf[256];
     ssize_t r = read(sock, buf, sizeof(buf) - 1);
     if (r > 0) {
         buf[r] = '\0';
         printf("[SS] NM reply: %s\n", buf);
+        log_event("RESPONSE", "127.0.0.1", NM_PORT, "-", "REGISTER_SS", buf);
     }
 
     close(sock);
@@ -664,7 +922,7 @@ static bool file_has_active_lock(const char *filename) {
     return locked;
 }
 
-static void handle_write_begin(int client, const char *filename, int sentence_index, WriteSession *session) {
+static void handle_write_begin(int client, const char *filename, int sentence_index, WriteSession *session, const char *username) {
     if (!session) {
         send_error(client, "UNKNOWN");
         return;
@@ -694,29 +952,34 @@ static void handle_write_begin(int client, const char *filename, int sentence_in
         return;
     }
 
-    if (sentence_count == 0) {
-        free(sentences);
-        sentences = malloc(sizeof(char *));
-        if (!sentences) {
-            free(content);
-            send_error(client, "UNKNOWN");
-            return;
-        }
-        sentences[0] = strdup("");
-        if (!sentences[0]) {
-            free(sentences);
-            free(content);
-            send_error(client, "UNKNOWN");
-            return;
-        }
-        sentence_count = 1;
-    }
-
-    if (sentence_index >= sentence_count) {
+    if (sentence_index > sentence_count) {
         free_string_array(sentences, sentence_count);
         free(content);
         send_error(client, "INVALID_INDEX");
         return;
+    }
+
+    int requested_index = sentence_index;
+    bool append_mode = false;
+
+    if (sentence_index == sentence_count) {
+        append_mode = true;
+        char **tmp = (char **)realloc(sentences, sizeof(char *) * (sentence_count + 1));
+        if (!tmp) {
+            free_string_array(sentences, sentence_count);
+            free(content);
+            send_error(client, "UNKNOWN");
+            return;
+        }
+        sentences = tmp;
+        sentences[sentence_count] = strdup("");
+        if (!sentences[sentence_count]) {
+            free_string_array(sentences, sentence_count);
+            free(content);
+            send_error(client, "UNKNOWN");
+            return;
+        }
+        sentence_count++;
     }
 
     int slot = acquire_sentence_lock(filename, sentence_index, client);
@@ -746,6 +1009,8 @@ static void handle_write_begin(int client, const char *filename, int sentence_in
     strncpy(session->filename, filename, sizeof(session->filename) - 1);
     session->filename[sizeof(session->filename) - 1] = '\0';
     session->sentence_index = sentence_index;
+    session->original_sentence_index = requested_index;
+    session->append_mode = append_mode;
     session->sentences = sentences;
     session->sentence_count = sentence_count;
     session->words = words;
@@ -754,6 +1019,12 @@ static void handle_write_begin(int client, const char *filename, int sentence_in
     session->trailing_punct = punctuation;
     session->original_content = content;
     session->dirty = false;
+    if (username) {
+        strncpy(session->username, username, sizeof(session->username) - 1);
+        session->username[sizeof(session->username) - 1] = '\0';
+    } else {
+        session->username[0] = '\0';
+    }
 
     send_ok_message(client, "LOCKED");
 }
@@ -781,6 +1052,8 @@ static void handle_update(int client, int word_index, const char *content, Write
         return;
     }
 
+    int updated_index = word_index;
+
     if (word_index == session->word_count) {
         int new_capacity = session->word_capacity > 0 ? session->word_capacity : 4;
         while (session->word_count >= new_capacity) {
@@ -797,9 +1070,14 @@ static void handle_update(int client, int word_index, const char *content, Write
             session->word_capacity = new_capacity;
         }
         session->words[session->word_count++] = replacement;
+        updated_index = session->word_count - 1;
     } else {
         free(session->words[word_index]);
         session->words[word_index] = replacement;
+    }
+
+    if (session->word_count > 0 && updated_index >= session->word_count - 1) {
+        refresh_trailing_punctuation(session);
     }
 
     session->dirty = true;
@@ -812,18 +1090,137 @@ static void handle_commit(int client, WriteSession *session) {
         return;
     }
 
-    char *sentence = join_words(session->words, session->word_count, session->trailing_punct);
-    if (!sentence) {
+    refresh_trailing_punctuation(session);
+
+    char *updated_text = join_words(session->words, session->word_count, session->trailing_punct);
+    if (!updated_text) {
         send_error(client, "UNKNOWN");
         session_reset(session);
         return;
     }
 
-    free(session->sentences[session->sentence_index]);
-    session->sentences[session->sentence_index] = sentence;
+    char **replacement = NULL;
+    int replacement_count = 0;
+    int replacement_capacity = 0;
 
-    char *new_content = join_sentences(session->sentences, session->sentence_count);
+    if (!split_into_sentences(updated_text, &replacement, &replacement_count) || replacement_count == 0) {
+        // Treat as a single sentence if splitter returned nothing
+        free_string_array(replacement, replacement_count);
+        replacement = NULL;
+        replacement_count = 0;
+        replacement_capacity = 0;
+        if (!append_sentence(&replacement, &replacement_count, &replacement_capacity, updated_text)) {
+            free(updated_text);
+            send_error(client, "UNKNOWN");
+            session_reset(session);
+            return;
+        }
+    }
+    free(updated_text);
+
+    char *latest_content = load_file(session->filename);
+    if (!latest_content) {
+        free_string_array(replacement, replacement_count);
+        send_error(client, "FILE_NOT_FOUND");
+        session_reset(session);
+        return;
+    }
+
+    char **current_sentences = NULL;
+    int current_count = 0;
+    if (!split_into_sentences(latest_content, &current_sentences, &current_count)) {
+        free(latest_content);
+        free_string_array(replacement, replacement_count);
+        send_error(client, "UNKNOWN");
+        session_reset(session);
+        return;
+    }
+    free(latest_content);
+
+    int target_index = -1;
+    if (session->append_mode) {
+        target_index = current_count;
+    } else {
+        const char *baseline = NULL;
+        if (session->sentences && session->original_sentence_index >= 0 &&
+            session->original_sentence_index < session->sentence_count) {
+            baseline = session->sentences[session->original_sentence_index];
+        }
+
+        if (baseline && *baseline) {
+            target_index = find_sentence_index_with_hint(current_sentences, current_count, baseline, session->original_sentence_index);
+        }
+
+        if (target_index < 0) {
+            target_index = session->original_sentence_index;
+        }
+        if (target_index < 0) {
+            target_index = 0;
+        }
+        if (target_index > current_count) {
+            target_index = current_count;
+        }
+    }
+
+    int merged_capacity = current_count + replacement_count + 4;
+    char **merged = (char **)malloc(sizeof(char *) * merged_capacity);
+    if (!merged) {
+        free_string_array(current_sentences, current_count);
+        free_string_array(replacement, replacement_count);
+        send_error(client, "UNKNOWN");
+        session_reset(session);
+        return;
+    }
+    int merged_count = 0;
+
+    // Copy sentences before the target index
+    int copy_limit = (target_index < current_count) ? target_index : current_count;
+    for (int i = 0; i < copy_limit; i++) {
+        if (!append_sentence(&merged, &merged_count, &merged_capacity, current_sentences[i])) {
+            free_string_array(current_sentences, current_count);
+            free_string_array(replacement, replacement_count);
+            free_string_array(merged, merged_count);
+            send_error(client, "UNKNOWN");
+            session_reset(session);
+            return;
+        }
+    }
+
+    // Insert replacement sentences
+    for (int i = 0; i < replacement_count; i++) {
+        if (!append_sentence(&merged, &merged_count, &merged_capacity, replacement[i])) {
+            free_string_array(current_sentences, current_count);
+            free_string_array(replacement, replacement_count);
+            free_string_array(merged, merged_count);
+            send_error(client, "UNKNOWN");
+            session_reset(session);
+            return;
+        }
+    }
+
+    // Copy remaining sentences after the replaced index
+    int start_index = current_count;
+    if (!session->append_mode) {
+        if (target_index < current_count) {
+            start_index = target_index + 1;
+        }
+    }
+    for (int i = start_index; i < current_count; i++) {
+        if (!append_sentence(&merged, &merged_count, &merged_capacity, current_sentences[i])) {
+            free_string_array(current_sentences, current_count);
+            free_string_array(replacement, replacement_count);
+            free_string_array(merged, merged_count);
+            send_error(client, "UNKNOWN");
+            session_reset(session);
+            return;
+        }
+    }
+
+    char *new_content = join_sentences(merged, merged_count);
     if (!new_content) {
+        free_string_array(current_sentences, current_count);
+        free_string_array(replacement, replacement_count);
+        free_string_array(merged, merged_count);
         send_error(client, "UNKNOWN");
         session_reset(session);
         return;
@@ -835,12 +1232,19 @@ static void handle_commit(int client, WriteSession *session) {
 
     if (save_file_atomic(session->filename, new_content) != 0) {
         free(new_content);
+        free_string_array(current_sentences, current_count);
+        free_string_array(replacement, replacement_count);
+        free_string_array(merged, merged_count);
         send_error(client, "UNKNOWN");
         session_reset(session);
         return;
     }
 
     free(new_content);
+    free_string_array(current_sentences, current_count);
+    free_string_array(replacement, replacement_count);
+    free_string_array(merged, merged_count);
+
     send_ok_message(client, "WRITE DONE");
     session_reset(session);
 }
@@ -949,21 +1353,41 @@ static void handle_stat(int client, const char *filename) {
         word_count++;
     }
 
+    size_t byte_count = strlen(content);
     free(content);
 
     char response[256];
-    snprintf(response, sizeof(response), 
-             "{\"status\":\"OK\",\"words\":%d,\"chars\":%d}\n", 
-             word_count, char_count);
-    send(client, response, strlen(response), 0);
+    snprintf(response, sizeof(response),
+             "{\"status\":\"OK\",\"words\":%d,\"chars\":%d,\"bytes\":%zu}",
+             word_count, char_count, byte_count);
+    send_json(client, response);
 }
 
 static void parse_and_handle(int client, char *buf, WriteSession *session) {
     char cmd[32];
     if (!json_get_string(buf, "cmd", cmd, sizeof(cmd))) {
+        g_log_ctx.cmd[0] = '\0';
+        g_log_ctx.username[0] = '\0';
+        log_event("REQUEST", g_log_ctx.ip, g_log_ctx.port, g_log_ctx.username, "UNKNOWN", buf);
         send_error(client, "UNKNOWN_CMD");
         return;
     }
+
+    char username[MAX_USERNAME] = {0};
+    json_get_string(buf, "username", username, sizeof(username));
+    if (username[0] != '\0') {
+        strncpy(g_log_ctx.username, username, sizeof(g_log_ctx.username) - 1);
+        g_log_ctx.username[sizeof(g_log_ctx.username) - 1] = '\0';
+    } else if (session && session->username[0] != '\0') {
+        strncpy(g_log_ctx.username, session->username, sizeof(g_log_ctx.username) - 1);
+        g_log_ctx.username[sizeof(g_log_ctx.username) - 1] = '\0';
+    } else {
+        g_log_ctx.username[0] = '\0';
+    }
+
+    strncpy(g_log_ctx.cmd, cmd, sizeof(g_log_ctx.cmd) - 1);
+    g_log_ctx.cmd[sizeof(g_log_ctx.cmd) - 1] = '\0';
+    log_event("REQUEST", g_log_ctx.ip, g_log_ctx.port, g_log_ctx.username, g_log_ctx.cmd, buf);
 
     if (strcmp(cmd, "READ") == 0) {
         char filename[MAX_FILENAME];
@@ -1000,7 +1424,7 @@ static void parse_and_handle(int client, char *buf, WriteSession *session) {
             send_error(client, "BAD_REQUEST");
             return;
         }
-        handle_write_begin(client, filename, sentence_index, session);
+        handle_write_begin(client, filename, sentence_index, session, g_log_ctx.username);
         return;
     }
 
@@ -1127,6 +1551,7 @@ void handle_client(int client_sock) {
 
             if (strlen(line_start) > 0) {
                 printf("[SS] Received: %s\n", line_start);
+                log_event("INFO", g_log_ctx.ip, g_log_ctx.port, g_log_ctx.username, g_log_ctx.cmd, line_start);
                 parse_and_handle(client_sock, line_start, &session);
             }
 
@@ -1146,17 +1571,35 @@ void handle_client(int client_sock) {
 
 
 static void *client_thread(void *arg) {
-    int client_sock = *(int *)arg;
-    free(arg);
+    ClientThreadArg *ctx = (ClientThreadArg *)arg;
+    if (!ctx) return NULL;
+
+    int client_sock = ctx->socket_fd;
+    struct sockaddr_in addr = ctx->addr;
+    free(ctx);
+
+    if (!inet_ntop(AF_INET, &addr.sin_addr, g_log_ctx.ip, sizeof(g_log_ctx.ip))) {
+        strncpy(g_log_ctx.ip, "unknown", sizeof(g_log_ctx.ip) - 1);
+        g_log_ctx.ip[sizeof(g_log_ctx.ip) - 1] = '\0';
+    }
+    g_log_ctx.port = ntohs(addr.sin_port);
+    g_log_ctx.username[0] = '\0';
+    g_log_ctx.cmd[0] = '\0';
+
+    log_event("INFO", g_log_ctx.ip, g_log_ctx.port, g_log_ctx.username, "CONNECT", "Client connected");
 
     handle_client(client_sock);
     close(client_sock);
+
+    log_event("INFO", g_log_ctx.ip, g_log_ctx.port, g_log_ctx.username, "DISCONNECT", "Client disconnected");
     return NULL;
 }
 
 
 int main() {
     ensure_directories();
+    init_logging();
+    log_event("INFO", "0.0.0.0", CLIENT_PORT, "-", "START", "Storage server starting");
 
     register_with_nm();
 
@@ -1182,12 +1625,13 @@ int main() {
             continue;
         }
 
-        int *arg = malloc(sizeof(int));
+        ClientThreadArg *arg = (ClientThreadArg *)malloc(sizeof(ClientThreadArg));
         if (!arg) {
             close(client_sock);
             continue;
         }
-        *arg = client_sock;
+        arg->socket_fd = client_sock;
+        memcpy(&arg->addr, &client_addr, sizeof(client_addr));
 
         pthread_t tid;
         if (pthread_create(&tid, NULL, client_thread, arg) != 0) {

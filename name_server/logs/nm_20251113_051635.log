@@ -1,0 +1,34 @@
+[2025-11-13 05:16:35] [INFO] IP=127.0.0.1 PORT=9000 USER=system MSG=Name Server started
+[2025-11-13 05:17:01] [INFO] IP=127.0.0.1 PORT=56038 USER=register_client MSG=Received command
+[2025-11-13 05:17:01] [INFO] IP=127.0.0.1 PORT=0 USER=user MSG=Client registered: user
+[2025-11-13 05:17:05] [INFO] IP=127.0.0.1 PORT=44776 USER=register_client MSG=Received command
+[2025-11-13 05:17:05] [INFO] IP=127.0.0.1 PORT=0 USER=parth MSG=Client registered: parth
+[2025-11-13 05:17:09] [INFO] IP=127.0.0.1 PORT=44784 USER=CREATE MSG=Received command
+[2025-11-13 05:17:13] [INFO] IP=127.0.0.1 PORT=34996 USER=CREATE MSG=Received command
+[2025-11-13 05:17:23] [INFO] IP=127.0.0.1 PORT=46344 USER=register_ss MSG=Received command
+[2025-11-13 05:17:23] [INFO] IP=127.0.0.1 PORT=9100 USER=SS MSG=Storage Server registered: 127.0.0.1:9100
+[2025-11-13 05:17:30] [INFO] IP=127.0.0.1 PORT=46346 USER=CREATE MSG=Received command
+[2025-11-13 05:17:30] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=File created: hello.txt by parth
+[2025-11-13 05:17:34] [INFO] IP=127.0.0.1 PORT=39110 USER=VIEW MSG=Received command
+[2025-11-13 05:17:34] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=VIEW command executed
+[2025-11-13 05:17:37] [INFO] IP=127.0.0.1 PORT=39112 USER=INFO MSG=Received command
+[2025-11-13 05:17:37] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=INFO command executed
+[2025-11-13 05:17:48] [INFO] IP=127.0.0.1 PORT=34602 USER=ADDACCESS MSG=Received command
+[2025-11-13 05:17:48] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=Access added: R to user for hello.txt
+[2025-11-13 05:17:51] [INFO] IP=127.0.0.1 PORT=34606 USER=VIEW MSG=Received command
+[2025-11-13 05:17:51] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=VIEW command executed
+[2025-11-13 05:17:54] [INFO] IP=127.0.0.1 PORT=34612 USER=VIEW MSG=Received command
+[2025-11-13 05:17:54] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=VIEW command executed
+[2025-11-13 05:18:00] [INFO] IP=127.0.0.1 PORT=45542 USER=VIEW MSG=Received command
+[2025-11-13 05:18:00] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=VIEW command executed
+[2025-11-13 05:18:05] [INFO] IP=127.0.0.1 PORT=45558 USER=INFO MSG=Received command
+[2025-11-13 05:18:05] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=INFO command executed
+[2025-11-13 05:18:09] [INFO] IP=127.0.0.1 PORT=46664 USER=WRITE MSG=Received command
+[2025-11-13 05:18:09] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=WRITE operation: hello.txt by parth
+[2025-11-13 05:18:27] [INFO] IP=127.0.0.1 PORT=35256 USER=INFO MSG=Received command
+[2025-11-13 05:18:27] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=INFO command executed
+[2025-11-13 05:18:33] [INFO] IP=127.0.0.1 PORT=35270 USER=VIEW MSG=Received command
+[2025-11-13 05:18:33] [INFO] IP=0.0.0.0 PORT=0 USER=parth MSG=VIEW command executed
+[2025-11-13 05:18:38] [INFO] IP=127.0.0.1 PORT=44816 USER=VIEW MSG=Received command
+[2025-11-13 05:18:38] [INFO] IP=0.0.0.0 PORT=0 USER=user MSG=VIEW command executed
+[2025-11-13 05:18:46] [INFO] IP=127.0.0.1 PORT=56428 USER=WRITE MSG=Received command

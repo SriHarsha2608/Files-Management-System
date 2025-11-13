@@ -130,6 +130,83 @@ void save_metadata();
 void load_metadata();
 void handle_register_ss(int ss_fd, const char *request, const char *ss_ip);
 void handle_exec(int client_fd, const char *request, const char *username);
+static int request_file_stats(const char *ip, int port, const char *filename, int *words, int *chars, int *bytes);
+static int request_file_stats(const char *ip, int port, const char *filename, int *words, int *chars, int *bytes) {
+    if (!ip || !filename) {
+        return 0;
+    }
+
+    int ss_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (ss_fd < 0) {
+        return 0;
+    }
+
+    struct sockaddr_in ss_addr;
+    memset(&ss_addr, 0, sizeof(ss_addr));
+    ss_addr.sin_family = AF_INET;
+    ss_addr.sin_port = htons(port);
+    if (inet_pton(AF_INET, ip, &ss_addr.sin_addr) <= 0) {
+        close(ss_fd);
+        return 0;
+    }
+
+    if (connect(ss_fd, (struct sockaddr *)&ss_addr, sizeof(ss_addr)) < 0) {
+        close(ss_fd);
+        return 0;
+    }
+
+    char stat_req[256];
+    int len = snprintf(stat_req, sizeof(stat_req),
+                       "{\"cmd\":\"STAT\",\"filename\":\"%s\"}\n",
+                       filename);
+    if (len <= 0) {
+        close(ss_fd);
+        return 0;
+    }
+
+    if (send(ss_fd, stat_req, len, 0) < 0) {
+        close(ss_fd);
+        return 0;
+    }
+
+    char stat_resp[512];
+    int total = 0;
+    int done = 0;
+    while (!done && total < (int)sizeof(stat_resp) - 1) {
+        int chunk = recv(ss_fd, stat_resp + total, (int)sizeof(stat_resp) - 1 - total, 0);
+        if (chunk <= 0) {
+            break;
+        }
+        total += chunk;
+        for (int i = total - chunk; i < total; i++) {
+            if (stat_resp[i] == '\n') {
+                done = 1;
+                total = i + 1;
+                break;
+            }
+        }
+    }
+    close(ss_fd);
+
+    if (total <= 0) {
+        return 0;
+    }
+
+    stat_resp[total] = '\0';
+    if (total > 0 && stat_resp[total - 1] == '\n') {
+        stat_resp[total - 1] = '\0';
+    }
+
+    if (!strstr(stat_resp, "\"status\":\"OK\"")) {
+        return 0;
+    }
+
+    if (words) *words = parse_json_int(stat_resp, "words");
+    if (chars) *chars = parse_json_int(stat_resp, "chars");
+    if (bytes) *bytes = parse_json_int(stat_resp, "bytes");
+    return 1;
+}
+static int request_file_stats(const char *ip, int port, const char *filename, int *words, int *chars, int *bytes);
 
 int main() {
     init_name_server();
@@ -558,49 +635,41 @@ void handle_register_ss(int ss_fd, const char *request, const char *ss_ip) {
         const char *files_start = strstr(request, "\"files\":[");
         if (files_start) {
             files_start += 9; // Skip past "files":[
-            
-            // Count files and allocate array
-            int file_count = 0;
-            const char *temp = files_start;
-            while (*temp && *temp != ']') {
-                if (*temp == '"') {
-                    file_count++;
-                    // Skip to closing quote
-                    temp++;
-                    while (*temp && *temp != '"') {
-                        if (*temp == '\\') temp++; // Skip escaped chars
-                        if (*temp) temp++;
+            storage_servers[ss_count].files = NULL;
+            storage_servers[ss_count].file_count = 0;
+
+            const char *p = files_start;
+            while (*p && *p != ']') {
+                if (*p == '"') {
+                    p++;
+                    const char *start = p;
+                    while (*p && *p != '"') {
+                        if (*p == '\\' && *(p + 1)) p++;
+                        if (*p) p++;
                     }
-                }
-                if (*temp) temp++;
-            }
-            file_count = file_count / 2; // Opening and closing quotes
-            
-            if (file_count > 0) {
-                storage_servers[ss_count].files = malloc(sizeof(char*) * file_count);
-                storage_servers[ss_count].file_count = 0;
-                
-                // Extract filenames
-                const char *p = files_start;
-                while (*p && *p != ']' && storage_servers[ss_count].file_count < file_count) {
-                    if (*p == '"') {
-                        p++;
-                        const char *start = p;
-                        while (*p && *p != '"') {
-                            if (*p == '\\') p++;
-                            if (*p) p++;
-                        }
-                        int len = p - start;
-                        if (len > 0 && len < MAX_FILENAME) {
-                            char *filename = malloc(len + 1);
+                    size_t len = (size_t)(p - start);
+                    if (len > 0 && len < MAX_FILENAME) {
+                        char *filename = (char *)malloc(len + 1);
+                        if (filename) {
                             strncpy(filename, start, len);
                             filename[len] = '\0';
-                            storage_servers[ss_count].files[storage_servers[ss_count].file_count++] = filename;
+
+                            char **tmp = realloc(storage_servers[ss_count].files,
+                                                 sizeof(char *) * (storage_servers[ss_count].file_count + 1));
+                            if (tmp) {
+                                storage_servers[ss_count].files = tmp;
+                                storage_servers[ss_count].files[storage_servers[ss_count].file_count++] = filename;
+                            } else {
+                                free(filename);
+                            }
                         }
                     }
-                    if (*p) p++;
                 }
+                if (*p) p++;
             }
+        }
+        if (!storage_servers[ss_count].files) {
+            storage_servers[ss_count].file_count = 0;
         }
         
         ss_count++;
@@ -646,99 +715,37 @@ void handle_view(int client_fd, const char *request, const char *username) {
                     if (!first) strcat(response, ",");
                     first = 0;
                     
+                    int words = 0;
+                    int chars = 0;
+                    int bytes = 0;
+                    int file_exists = request_file_stats(file->ss_ip, file->ss_port, file->filename, &words, &chars, &bytes);
+
                     if (show_details) {
-                        char entry[512];
-                        // Format timestamp as "YYYY-MM-DD HH:MM"
-                        struct tm *tm_info = localtime(&file->last_accessed);
-                        char timestamp[32];
-                        strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M", tm_info);
-                        
-                        // Get file size from SS (for now, we'll request it)
-                        int words = 0;
-                        int chars = 0;
-                        int file_exists = 0;
-                        
-                        // Try to get stats from SS
-                        int ss_fd = socket(AF_INET, SOCK_STREAM, 0);
-                        if (ss_fd >= 0) {
-                            struct sockaddr_in ss_addr;
-                            ss_addr.sin_family = AF_INET;
-                            ss_addr.sin_port = htons(file->ss_port);
-                            inet_pton(AF_INET, file->ss_ip, &ss_addr.sin_addr);
-                            
-                            if (connect(ss_fd, (struct sockaddr *)&ss_addr, sizeof(ss_addr)) == 0) {
-                                char stat_req[256];
-                                snprintf(stat_req, sizeof(stat_req),
-                                        "{\"cmd\":\"STAT\",\"filename\":\"%s\"}\n",
-                                        file->filename);
-                                send(ss_fd, stat_req, strlen(stat_req), 0);
-                                
-                                char stat_resp[512];
-                                int bytes = recv(ss_fd, stat_resp, sizeof(stat_resp) - 1, 0);
-                                if (bytes > 0) {
-                                    stat_resp[bytes] = '\0';
-                                    // Check if file exists (status != ERR)
-                                    if (strstr(stat_resp, "\"status\":\"OK\"")) {
-                                        file_exists = 1;
-                                        words = parse_json_int(stat_resp, "words");
-                                        chars = parse_json_int(stat_resp, "chars");
-                                    }
-                                }
-                            }
-                            close(ss_fd);
-                        }
-                        
-                        // Only include file if it actually exists on storage server
                         if (file_exists) {
+                            char entry[512];
+                            struct tm *tm_info = localtime(&file->last_accessed);
+                            char timestamp[32];
+                            strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M", tm_info);
+
                             snprintf(entry, sizeof(entry),
-                                    "{\"filename\":\"%s\",\"owner\":\"%s\",\"words\":%d,\"chars\":%d,\"last_accessed\":\"%s\"}",
-                                    file->filename, file->owner, words, chars, timestamp);
+                                    "{\"filename\":\"%s\",\"owner\":\"%s\",\"words\":%d,\"chars\":%d,\"bytes\":%d,\"last_accessed\":\"%s\"}",
+                                    file->filename, file->owner, words, chars, bytes, timestamp);
                             strcat(response, entry);
                         } else {
-                            // File doesn't exist, revert the comma we might have added
                             if (!first) {
                                 size_t len = strlen(response);
                                 if (len > 0 && response[len - 1] == ',') {
                                     response[len - 1] = '\0';
                                 }
                             }
-                            first = 1; // Reset first flag since we didn't add this file
+                            first = 1;
                         }
                     } else {
-                        // For simple view, also verify file exists
-                        int file_exists = 0;
-                        int ss_fd = socket(AF_INET, SOCK_STREAM, 0);
-                        if (ss_fd >= 0) {
-                            struct sockaddr_in ss_addr;
-                            ss_addr.sin_family = AF_INET;
-                            ss_addr.sin_port = htons(file->ss_port);
-                            inet_pton(AF_INET, file->ss_ip, &ss_addr.sin_addr);
-                            
-                            if (connect(ss_fd, (struct sockaddr *)&ss_addr, sizeof(ss_addr)) == 0) {
-                                char stat_req[256];
-                                snprintf(stat_req, sizeof(stat_req),
-                                        "{\"cmd\":\"STAT\",\"filename\":\"%s\"}\n",
-                                        file->filename);
-                                send(ss_fd, stat_req, strlen(stat_req), 0);
-                                
-                                char stat_resp[512];
-                                int bytes = recv(ss_fd, stat_resp, sizeof(stat_resp) - 1, 0);
-                                if (bytes > 0) {
-                                    stat_resp[bytes] = '\0';
-                                    if (strstr(stat_resp, "\"status\":\"OK\"")) {
-                                        file_exists = 1;
-                                    }
-                                }
-                            }
-                            close(ss_fd);
-                        }
-                        
                         if (file_exists) {
                             char entry[300];
                             snprintf(entry, sizeof(entry), "\"%s\"", file->filename);
                             strcat(response, entry);
                         } else {
-                            // File doesn't exist, revert the comma
                             if (!first) {
                                 size_t len = strlen(response);
                                 if (len > 0 && response[len - 1] == ',') {
@@ -911,7 +918,6 @@ void handle_info(int client_fd, const char *request, const char *username) {
         return;
     }
     
-    // Build access list JSON array
     char access_json[1024];
     access_json[0] = '\0';
     strcat(access_json, "[");
@@ -928,27 +934,41 @@ void handle_info(int client_fd, const char *request, const char *username) {
     }
 
     strcat(access_json, "]");
-    
-    // Format timestamps
+
     char created_str[64], modified_str[64], accessed_str[64];
     struct tm *tm_info;
-    
+
     tm_info = localtime(&file->created_at);
     strftime(created_str, sizeof(created_str), "%Y-%m-%d %H:%M:%S", tm_info);
-    
+
     tm_info = localtime(&file->last_modified);
     strftime(modified_str, sizeof(modified_str), "%Y-%m-%d %H:%M:%S", tm_info);
-    
+
     tm_info = localtime(&file->last_accessed);
     strftime(accessed_str, sizeof(accessed_str), "%Y-%m-%d %H:%M:%S", tm_info);
-    
+
+    char file_owner[MAX_USERNAME];
+    char file_ss_ip[INET_ADDRSTRLEN];
+    int file_ss_port = file->ss_port;
+    char last_accessed_by[MAX_USERNAME];
+
+    strcpy(file_owner, file->owner);
+    strcpy(file_ss_ip, file->ss_ip);
+    strcpy(last_accessed_by, file->last_accessed_by);
+
+    pthread_mutex_unlock(&files_mutex);
+
+    int words = 0;
+    int chars = 0;
+    int bytes = 0;
+    request_file_stats(file_ss_ip, file_ss_port, filename, &words, &chars, &bytes);
+
     char response[BUFFER_SIZE];
     snprintf(response, sizeof(response),
-            "{\"status\":\"OK\",\"filename\":\"%s\",\"owner\":\"%s\",\"created_at\":\"%s\",\"last_modified\":\"%s\",\"last_accessed\":\"%s\",\"last_accessed_by\":\"%s\",\"access\":%s,\"ss_ip\":\"%s\",\"ss_port\":%d}",
-            file->filename, file->owner, created_str, modified_str, accessed_str, file->last_accessed_by, access_json, file->ss_ip, file->ss_port);
-    
-    pthread_mutex_unlock(&files_mutex);
-    
+            "{\"status\":\"OK\",\"filename\":\"%s\",\"owner\":\"%s\",\"created_at\":\"%s\",\"last_modified\":\"%s\",\"last_accessed\":\"%s\",\"last_accessed_by\":\"%s\",\"words\":%d,\"chars\":%d,\"bytes\":%d,\"access\":%s,\"ss_ip\":\"%s\",\"ss_port\":%d}",
+            filename, file_owner, created_str, modified_str, accessed_str, last_accessed_by,
+            words, chars, bytes, access_json, file_ss_ip, file_ss_port);
+
     log_message("INFO", "INFO command executed", "0.0.0.0", 0, username);
     send_response(client_fd, response);
 }
