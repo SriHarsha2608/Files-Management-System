@@ -843,10 +843,21 @@ void handle_write(const char *filename, int sentence_index) {
         int word_index;
         char content[512];
         char index_token[32];
-        if (sscanf(input, "%31s %[^\\n]", index_token, content) == 2) {
+        if (sscanf(input, "%31s %[^\n]", index_token, content) == 2) {
             int replace_word = 0;
             size_t token_len = strlen(index_token);
-            if (token_len > 0 && index_token[token_len - 1] == '!') {
+            
+            // Check if index_token ends with '!' (replace mode indicator)
+            // Only treat '!' as replace flag if ALL other characters are digits
+            int all_digits_before = 1;
+            for (size_t i = 0; i < token_len - 1; i++) {
+                if (!isdigit((unsigned char)index_token[i])) {
+                    all_digits_before = 0;
+                    break;
+                }
+            }
+            
+            if (token_len > 1 && index_token[token_len - 1] == '!' && all_digits_before) {
                 replace_word = 1;
                 index_token[token_len - 1] = '\0';
                 token_len--;
