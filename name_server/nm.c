@@ -206,7 +206,6 @@ static int request_file_stats(const char *ip, int port, const char *filename, in
     if (bytes) *bytes = parse_json_int(stat_resp, "bytes");
     return 1;
 }
-static int request_file_stats(const char *ip, int port, const char *filename, int *words, int *chars, int *bytes);
 
 int main() {
     init_name_server();
@@ -623,65 +622,127 @@ void handle_register_ss(int ss_fd, const char *request, const char *ss_ip) {
     
     pthread_mutex_lock(&ss_mutex);
     
-    if (ss_count < MAX_STORAGE_SERVERS) {
-        strcpy(storage_servers[ss_count].ip, ip);
-        storage_servers[ss_count].nm_port = nm_port;
-        storage_servers[ss_count].client_port = client_port;
-        storage_servers[ss_count].socket_fd = ss_fd;
-        storage_servers[ss_count].active = 1;
-        storage_servers[ss_count].connected_at = time(NULL);
+    // Check if this SS already exists (based on IP and client_port)
+    int existing_index = -1;
+    for (int i = 0; i < ss_count; i++) {
+        if (strcmp(storage_servers[i].ip, ip) == 0 && 
+            storage_servers[i].client_port == client_port) {
+            existing_index = i;
+            break;
+        }
+    }
+    
+    int ss_index;
+    if (existing_index >= 0) {
+        // Update existing SS entry
+        ss_index = existing_index;
+        storage_servers[ss_index].nm_port = nm_port;
+        storage_servers[ss_index].socket_fd = ss_fd;
+        storage_servers[ss_index].active = 1;
+        storage_servers[ss_index].connected_at = time(NULL);
         
-        // Parse files list from JSON array
-        const char *files_start = strstr(request, "\"files\":[");
-        if (files_start) {
-            files_start += 9; // Skip past "files":[
-            storage_servers[ss_count].files = NULL;
-            storage_servers[ss_count].file_count = 0;
+        // Free old files list
+        if (storage_servers[ss_index].files) {
+            for (int i = 0; i < storage_servers[ss_index].file_count; i++) {
+                free(storage_servers[ss_index].files[i]);
+            }
+            free(storage_servers[ss_index].files);
+            storage_servers[ss_index].files = NULL;
+            storage_servers[ss_index].file_count = 0;
+        }
+    } else if (ss_count < MAX_STORAGE_SERVERS) {
+        // Add new SS entry
+        ss_index = ss_count;
+        strcpy(storage_servers[ss_index].ip, ip);
+        storage_servers[ss_index].nm_port = nm_port;
+        storage_servers[ss_index].client_port = client_port;
+        storage_servers[ss_index].socket_fd = ss_fd;
+        storage_servers[ss_index].active = 1;
+        storage_servers[ss_index].connected_at = time(NULL);
+        storage_servers[ss_index].files = NULL;
+        storage_servers[ss_index].file_count = 0;
+        ss_count++;
+    } else {
+        pthread_mutex_unlock(&ss_mutex);
+        send_response(ss_fd, "{\"status\":\"ERR\",\"reason\":\"MAX_SS_REACHED\"}");
+        return;
+    }
+    
+    // Parse files list from JSON array
+    const char *files_start = strstr(request, "\"files\":[");
+    if (files_start) {
+        files_start += 9; // Skip past "files":[
 
-            const char *p = files_start;
-            while (*p && *p != ']') {
-                if (*p == '"') {
-                    p++;
-                    const char *start = p;
-                    while (*p && *p != '"') {
-                        if (*p == '\\' && *(p + 1)) p++;
-                        if (*p) p++;
-                    }
-                    size_t len = (size_t)(p - start);
-                    if (len > 0 && len < MAX_FILENAME) {
-                        char *filename = (char *)malloc(len + 1);
-                        if (filename) {
-                            strncpy(filename, start, len);
-                            filename[len] = '\0';
+        const char *p = files_start;
+        while (*p && *p != ']') {
+            if (*p == '"') {
+                p++;
+                const char *start = p;
+                while (*p && *p != '"') {
+                    if (*p == '\\' && *(p + 1)) p++;
+                    if (*p) p++;
+                }
+                size_t len = (size_t)(p - start);
+                if (len > 0 && len < MAX_FILENAME) {
+                    char *filename = (char *)malloc(len + 1);
+                    if (filename) {
+                        strncpy(filename, start, len);
+                        filename[len] = '\0';
 
-                            char **tmp = realloc(storage_servers[ss_count].files,
-                                                 sizeof(char *) * (storage_servers[ss_count].file_count + 1));
-                            if (tmp) {
-                                storage_servers[ss_count].files = tmp;
-                                storage_servers[ss_count].files[storage_servers[ss_count].file_count++] = filename;
-                            } else {
-                                free(filename);
-                            }
+                        char **tmp = realloc(storage_servers[ss_index].files,
+                                             sizeof(char *) * (storage_servers[ss_index].file_count + 1));
+                        if (tmp) {
+                            storage_servers[ss_index].files = tmp;
+                            storage_servers[ss_index].files[storage_servers[ss_index].file_count++] = filename;
+                        } else {
+                            free(filename);
                         }
                     }
                 }
-                if (*p) p++;
             }
+            if (*p) p++;
         }
-        if (!storage_servers[ss_count].files) {
-            storage_servers[ss_count].file_count = 0;
-        }
-        
-        ss_count++;
-        
+    }
+    
     char log_msg[512];
-        snprintf(log_msg, sizeof(log_msg), "Storage Server registered: %s:%d", ip, client_port);
+    if (existing_index >= 0) {
+        snprintf(log_msg, sizeof(log_msg), "Storage Server re-registered: %s:%d (was offline)", ip, client_port);
         log_message("INFO", log_msg, ip, client_port, "SS");
         
-        send_response(ss_fd, "{\"status\":\"OK\",\"msg\":\"SS Registered successfully\"}");
+        // Update all files that belong to this SS with new connection info
+        pthread_mutex_lock(&files_mutex);
+        int files_updated = 0;
+        for (int i = 0; i < MAX_FILES; i++) {
+            HashNode *node = file_hash_table[i];
+            while (node) {
+                FileMetadata *file = node->file;
+                if (file->active && strcmp(file->ss_ip, ip) == 0 && file->ss_port == client_port) {
+                    // File belongs to this SS - ensure it has the correct info
+                    strcpy(file->ss_ip, ip);
+                    file->ss_port = client_port;
+                    
+                    // Remove from cache to force fresh lookup
+                    cache_remove(file->filename);
+                    files_updated++;
+                    
+                    char update_msg[256];
+                    snprintf(update_msg, sizeof(update_msg), "Updated file mapping: %s -> %s:%d", 
+                             file->filename, ip, client_port);
+                    log_message("INFO", update_msg, ip, client_port, "SS");
+                }
+                node = node->next;
+            }
+        }
+        pthread_mutex_unlock(&files_mutex);
+        
+        snprintf(log_msg, sizeof(log_msg), "Re-registration complete: %d files updated", files_updated);
+        log_message("INFO", log_msg, ip, client_port, "SS");
     } else {
-        send_response(ss_fd, "{\"status\":\"ERR\",\"reason\":\"MAX_SS_REACHED\"}");
+        snprintf(log_msg, sizeof(log_msg), "Storage Server registered: %s:%d", ip, client_port);
+        log_message("INFO", log_msg, ip, client_port, "SS");
     }
+    
+    send_response(ss_fd, "{\"status\":\"OK\",\"msg\":\"SS Registered successfully\"}");
     
     pthread_mutex_unlock(&ss_mutex);
 }
@@ -1109,11 +1170,12 @@ void handle_file_operation(int client_fd, const char *request, const char *usern
             "{\"status\":\"OK\",\"ss_ip\":\"%s\",\"ss_port\":%d}",
             file->ss_ip, file->ss_port);
     
-    pthread_mutex_unlock(&files_mutex);
-    
     char log_msg[512];
-    snprintf(log_msg, sizeof(log_msg), "%s operation: %s by %s", cmd, filename, username);
+    snprintf(log_msg, sizeof(log_msg), "%s operation: %s by %s (SS: %s:%d)", 
+             cmd, filename, username, file->ss_ip, file->ss_port);
     log_message("INFO", log_msg, "0.0.0.0", 0, username);
+    
+    pthread_mutex_unlock(&files_mutex);
     
     save_metadata();
     send_response(client_fd, response);

@@ -42,6 +42,13 @@ run-client:
 	./$(CLIENT_BIN)
 
 run-ss:
-	./$(SS_BIN)
+	./$(SS_BIN) 9100
+
+run-ss-port:
+	@if [ -z "$(PORT)" ]; then \
+		echo "Usage: make run-ss-port PORT=<port_number>"; \
+	else \
+		./$(SS_BIN) $(PORT); \
+	fi
 
 .PHONY: all clean run-nm run-client run-ss client nm ss

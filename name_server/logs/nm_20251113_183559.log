@@ -1,4 +1,0 @@
-[2025-11-13 18:35:59] [INFO] IP=127.0.0.1 PORT=9000 USER=system MSG=Name Server started
-[2025-11-13 18:36:13] [INFO] IP=127.0.0.1 PORT=43548 USER=register_client MSG=Received command
-[2025-11-13 18:36:13] [INFO] IP=127.0.0.1 PORT=0 USER=parth MSG=Client registered: parth
-[2025-11-13 18:36:16] [INFO] IP=127.0.0.1 PORT=45272 USER=CREATE MSG=Received command

@@ -1628,27 +1628,58 @@ static void *client_thread(void *arg) {
 }
 
 
-int main() {
+int main(int argc, char *argv[]) {
+    // Parse command line argument for port
+    if (argc > 1) {
+        int port = atoi(argv[1]);
+        if (port > 0 && port < 65536) {
+            CLIENT_PORT = port;
+        } else {
+            fprintf(stderr, "Invalid port number. Using default port %d\n", CLIENT_PORT);
+        }
+    }
+
     ensure_directories();
     init_logging();
     log_event("INFO", "0.0.0.0", CLIENT_PORT, "-", "START", "Storage server starting");
-
-    register_with_nm();
 
     int server_sock, client_sock;
     struct sockaddr_in server_addr, client_addr;
     socklen_t addr_size;
 
     server_sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (server_sock < 0) {
+        perror("[SS] Socket creation failed");
+        return 1;
+    }
+
+    // Set SO_REUSEADDR to allow immediate reuse of the port
+    int opt = 1;
+    if (setsockopt(server_sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
+        perror("[SS] setsockopt failed");
+        close(server_sock);
+        return 1;
+    }
 
     server_addr.sin_family = AF_INET;
     server_addr.sin_port = htons(CLIENT_PORT);
     server_addr.sin_addr.s_addr = INADDR_ANY;
 
-    bind(server_sock, (struct sockaddr*)&server_addr, sizeof(server_addr));
-    listen(server_sock, 5);
+    if (bind(server_sock, (struct sockaddr*)&server_addr, sizeof(server_addr)) < 0) {
+        perror("[SS] Bind failed");
+        close(server_sock);
+        return 1;
+    }
+    
+    if (listen(server_sock, 5) < 0) {
+        perror("[SS] Listen failed");
+        close(server_sock);
+        return 1;
+    }
 
     printf("[SS] Storage Server ready on port %d\n", CLIENT_PORT);
+    
+    register_with_nm();
 
     while(1) {
         addr_size = sizeof(client_addr);
