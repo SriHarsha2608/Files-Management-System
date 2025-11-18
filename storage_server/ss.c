@@ -12,9 +12,13 @@
 #include <stdbool.h>
 #include <time.h>
 
-#define DATA_DIR "./storage_server/data/"
-#define SNAP_DIR "./storage_server/snapshots/"
-#define NM_IP "127.0.0.1"
+// Global path variables
+char BASE_DIR[1024] = "./storage_server";
+char DATA_DIR[1024];
+char SNAP_DIR[1024];
+char LOG_DIR[1024];
+
+char NM_IP[INET_ADDRSTRLEN] = "127.0.0.1";  // Default, can be overridden by command-line
 #define NM_PORT 9000
 #define MAX_FILENAME 256
 #define MAX_MSG 4096
@@ -94,8 +98,15 @@ static void refresh_trailing_punctuation(WriteSession *session);
 static int find_sentence_index_with_hint(char **sentences, int count, const char *target, int hint_index);
 
 void ensure_directories() {
+    // Initialize path variables
+    snprintf(DATA_DIR, sizeof(DATA_DIR), "%s/data/", BASE_DIR);
+    snprintf(SNAP_DIR, sizeof(SNAP_DIR), "%s/snapshots/", BASE_DIR);
+    snprintf(LOG_DIR, sizeof(LOG_DIR), "%s/logs", BASE_DIR);
+    
+    mkdir(BASE_DIR, 0777);
     mkdir(DATA_DIR, 0777);
     mkdir(SNAP_DIR, 0777);
+    mkdir(LOG_DIR, 0755);
 }
 
 void build_filepath(char *dest, const char *filename) {
@@ -103,7 +114,7 @@ void build_filepath(char *dest, const char *filename) {
 }
 
 void build_snapshot_path(char *dest, const char *filename) {
-    snprintf(dest, 512, "%s%s.bak", SNAP_DIR, filename);
+    snprintf(dest, 1024, "%s%s.bak", SNAP_DIR, filename);
 }
 
 int file_exists(const char *path) {
@@ -137,18 +148,20 @@ static void init_logging(void) {
         return;
     }
 
-    mkdir("storage_server/logs", 0755);
-
     time_t now = time(NULL);
     struct tm *tm_info = localtime(&now);
-    char filename[256];
+    char filename[1024];
     if (tm_info) {
-        strftime(filename, sizeof(filename), "storage_server/logs/ss_%Y%m%d_%H%M%S.log", tm_info);
+        strftime(filename, sizeof(filename), "ss_%Y%m%d_%H%M%S.log", tm_info);
+        char full_path[1024];
+        snprintf(full_path, sizeof(full_path), "%s/%s", LOG_DIR, filename);
+        g_log_file = fopen(full_path, "a");
     } else {
-        snprintf(filename, sizeof(filename), "storage_server/logs/ss.log");
+        char full_path[1024];
+        snprintf(full_path, sizeof(full_path), "%s/ss.log", LOG_DIR);
+        g_log_file = fopen(full_path, "a");
     }
 
-    g_log_file = fopen(filename, "a");
     if (!g_log_file) {
         pthread_mutex_unlock(&g_log_mutex);
         return;
@@ -206,7 +219,7 @@ static char *build_files_manifest(void) {
             continue;
         }
 
-        char path[512];
+        char path[1024];
         snprintf(path, sizeof(path), "%s%s", DATA_DIR, entry->d_name);
         struct stat st;
         if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -710,8 +723,8 @@ static void session_reset(WriteSession *session) {
 static int save_file_atomic(const char *filename, const char *content) {
     if (!filename || !content) return -1;
 
-    char path[512];
-    char tmp_path[512];
+    char path[1024];
+    char tmp_path[1024];
     build_filepath(path, filename);
     snprintf(tmp_path, sizeof(tmp_path), "%s%s.tmp", DATA_DIR, filename);
 
@@ -791,7 +804,7 @@ static char *json_escape(const char *src) {
 }
 
 char *load_file(const char *filename) {
-    char path[512];
+    char path[1024];
     build_filepath(path, filename);
 
     FILE *f = fopen(path, "r");
@@ -809,7 +822,7 @@ char *load_file(const char *filename) {
 }
 
 void save_file(const char *filename, const char *content) {
-    char path[512];
+    char path[1024];
     build_filepath(path, filename);
 
     FILE *f = fopen(path, "w");
@@ -818,7 +831,7 @@ void save_file(const char *filename, const char *content) {
 }
 
 void save_snapshot(const char *filename, const char *content) {
-    char path[512];
+    char path[1024];
     build_snapshot_path(path, filename);
 
     FILE *f = fopen(path, "w");
@@ -832,7 +845,7 @@ static void handle_create_file(int client, const char *filename, const char *ini
         return;
     }
 
-    char path[512];
+    char path[1024];
     build_filepath(path, filename);
 
     if (file_exists(path)) {
@@ -1415,7 +1428,7 @@ static void handle_undo(int client, const char *filename) {
         return;
     }
 
-    char path[512];
+    char path[1024];
     build_snapshot_path(path, filename);
     FILE *f = fopen(path, "r");
     if (!f) {
@@ -1651,11 +1664,11 @@ static void parse_and_handle(int client, char *buf, WriteSession *session) {
             send_error(client, "BAD_REQUEST");
             return;
         }
-        char filepath[512];
+        char filepath[1024];
         snprintf(filepath, sizeof(filepath), "%s/%s", DATA_DIR, filename);
         if (remove(filepath) == 0) {
             // Also remove snapshot if it exists
-            char snappath[512];
+            char snappath[1024];
             snprintf(snappath, sizeof(snappath), "%s/%s.bak", SNAP_DIR, filename);
             remove(snappath);  // Ignore errors if snapshot doesn't exist
             send_ok_message(client, NULL);
@@ -1764,7 +1777,8 @@ static void *client_thread(void *arg) {
 
 
 int main(int argc, char *argv[]) {
-    // Parse command line argument for port
+    // Parse command line arguments
+    // Usage: ./ss [port] [nm_ip]
     if (argc > 1) {
         int port = atoi(argv[1]);
         if (port > 0 && port < 65536) {
@@ -1772,6 +1786,15 @@ int main(int argc, char *argv[]) {
         } else {
             fprintf(stderr, "Invalid port number. Using default port %d\n", CLIENT_PORT);
         }
+    }
+    
+    if (argc > 2) {
+        strncpy(NM_IP, argv[2], INET_ADDRSTRLEN - 1);
+        NM_IP[INET_ADDRSTRLEN - 1] = '\0';
+        printf("[SS] Connecting to Name Server at %s:%d\n", NM_IP, NM_PORT);
+    } else {
+        printf("[SS] Usage: %s [port] [nm_ip]\n", argv[0]);
+        printf("[SS] Using default Name Server IP: %s\n", NM_IP);
     }
 
     ensure_directories();

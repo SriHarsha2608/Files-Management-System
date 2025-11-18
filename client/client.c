@@ -8,7 +8,7 @@
 #include <time.h>
 #include <ctype.h>
 
-#define NM_IP "127.0.0.1"
+char NM_IP[INET_ADDRSTRLEN] = "127.0.0.1";  // Default, can be overridden by command-line
 #define NM_PORT 9000
 #define BUFFER_SIZE 8192
 #define MAX_USERNAME 64
@@ -38,7 +38,17 @@ void handle_exec(const char *filename);
 void print_help();
 void print_view_response(const char *response, const char *flags);
 
-int main() {
+int main(int argc, char *argv[]) {
+    // Parse command line argument for name server IP
+    if (argc > 1) {
+        strncpy(NM_IP, argv[1], INET_ADDRSTRLEN - 1);
+        NM_IP[INET_ADDRSTRLEN - 1] = '\0';
+        printf("Connecting to Name Server at %s:%d\n", NM_IP, NM_PORT);
+    } else {
+        printf("Usage: %s [name_server_ip]\n", argv[0]);
+        printf("Using default Name Server IP: %s\n", NM_IP);
+    }
+    
     printf("Enter username: ");
     if (!fgets(current_username, sizeof(current_username), stdin)) {
         fprintf(stderr, "Failed to read username\n");
@@ -1076,6 +1086,7 @@ void handle_stream(const char *filename) {
 
                 printf("%s ", word);
                 fflush(stdout);
+                usleep(100000);  // 0.1 second delay (100,000 microseconds)
                 printed_words = 1;
             } else if ((unsigned char)ch >= 32 || ch == '\t') {
                 if (word_len < sizeof(word) - 1) {
@@ -1104,6 +1115,7 @@ void handle_stream(const char *filename) {
         } else if (word[0] != '\0') {
             printf("%s ", word);
             fflush(stdout);
+            usleep(100000);  // 0.1 second delay
             printed_words = 1;
         }
     }

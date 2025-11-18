@@ -5,12 +5,14 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <pthread.h>
 #include <time.h>
 #include <errno.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <ctype.h>
+#include <libgen.h>
 
 #define NM_PORT 9000
 #define MAX_CLIENTS 100
@@ -21,6 +23,11 @@
 #define MAX_FILENAME 256
 #define MAX_USERNAME 64
 #define CACHE_SIZE 50
+
+// Global path variables
+char BASE_DIR[1024] = "./name_server";
+char LOG_DIR[1024];
+char METADATA_FILE[1024];
 
 // LRU Cache structures
 // Forward declaration so we can use pointers to FileMetadata before it's defined
@@ -73,6 +80,8 @@ struct FileMetadata {
     char owner[MAX_USERNAME];
     char ss_ip[INET_ADDRSTRLEN];
     int ss_port;
+    char backup_ss_ip[INET_ADDRSTRLEN];  // Backup storage server IP
+    int backup_ss_port;                   // Backup storage server port
     AccessEntry *access_list;
     int active;
     time_t created_at;
@@ -277,15 +286,20 @@ int main() {
 }
 
 void init_name_server() {
+    // Initialize paths
+    snprintf(LOG_DIR, sizeof(LOG_DIR), "%s/logs", BASE_DIR);
+    snprintf(METADATA_FILE, sizeof(METADATA_FILE), "%s/metadata_store.json", BASE_DIR);
+    
     // Create logs directory if it doesn't exist
-    mkdir("name_server/logs", 0755);
+    mkdir(BASE_DIR, 0755);
+    mkdir(LOG_DIR, 0755);
     
     // Open log file
-    char log_filename[256];
+    char log_filename[1024];
     time_t now = time(NULL);
     struct tm *t = localtime(&now);
-    snprintf(log_filename, sizeof(log_filename), "name_server/logs/nm_%04d%02d%02d_%02d%02d%02d.log",
-             t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
+    snprintf(log_filename, sizeof(log_filename), "%s/nm_%04d%02d%02d_%02d%02d%02d.log",
+             LOG_DIR, t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
              t->tm_hour, t->tm_min, t->tm_sec);
     
     log_file = fopen(log_filename, "w");
@@ -831,14 +845,13 @@ void handle_list(int client_fd, const char *username) {
     
     int first = 1;
     for (int i = 0; i < client_count; i++) {
-        if (clients[i].active) {
-            if (!first) strcat(response, ",");
-            first = 0;
-            
-            char entry[128];
-            snprintf(entry, sizeof(entry), "\"%s\"", clients[i].username);
-            strcat(response, entry);
-        }
+        // Show ALL registered users, not just currently active ones
+        if (!first) strcat(response, ",");
+        first = 0;
+        
+        char entry[128];
+        snprintf(entry, sizeof(entry), "\"%s\"", clients[i].username);
+        strcat(response, entry);
     }
     
     strcat(response, "]}");
@@ -872,50 +885,92 @@ void handle_create(int client_fd, const char *request, const char *username) {
         return;
     }
 
-    char ss_ip[INET_ADDRSTRLEN];
-    int ss_port = storage_servers[0].client_port;
-    strcpy(ss_ip, storage_servers[0].ip);
-    pthread_mutex_unlock(&ss_mutex);
+    // Try each available storage server in sequence until one succeeds
+    char ss_ip[INET_ADDRSTRLEN] = {0};
+    int ss_port = 0;
+    int ss_fd = -1;
+    int success = 0;
+    char ss_response[512] = {0};
+    
+    static int next_ss_index = 0;  // Round-robin counter
+    int start_index = next_ss_index;
+    
+    for (int attempt = 0; attempt < ss_count; attempt++) {
+        int ss_index = (start_index + attempt) % ss_count;
+        
+        if (!storage_servers[ss_index].active) {
+            continue;  // Skip inactive storage servers
+        }
+        
+        strcpy(ss_ip, storage_servers[ss_index].ip);
+        ss_port = storage_servers[ss_index].client_port;
+        
+        pthread_mutex_unlock(&ss_mutex);
+        
+        // Try to connect to this SS
+        ss_fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (ss_fd < 0) {
+            pthread_mutex_lock(&ss_mutex);
+            continue;
+        }
 
-    int ss_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (ss_fd < 0) {
-        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"SS_DOWN\"}");
-        return;
-    }
+        struct sockaddr_in ss_addr;
+        ss_addr.sin_family = AF_INET;
+        ss_addr.sin_port = htons(ss_port);
+        inet_pton(AF_INET, ss_ip, &ss_addr.sin_addr);
 
-    struct sockaddr_in ss_addr;
-    ss_addr.sin_family = AF_INET;
-    ss_addr.sin_port = htons(ss_port);
-    inet_pton(AF_INET, ss_ip, &ss_addr.sin_addr);
+        if (connect(ss_fd, (struct sockaddr *)&ss_addr, sizeof(ss_addr)) < 0) {
+            close(ss_fd);
+            ss_fd = -1;
+            pthread_mutex_lock(&ss_mutex);
+            continue;
+        }
 
-    if (connect(ss_fd, (struct sockaddr *)&ss_addr, sizeof(ss_addr)) < 0) {
+        // Send CREATE request
+        char ss_request[512];
+        int len = snprintf(ss_request, sizeof(ss_request),
+                           "{\"cmd\":\"CREATE\",\"filename\":\"%s\",\"content\":\"\"}\n",
+                           filename);
+        send(ss_fd, ss_request, len, 0);
+
+        // Receive response
+        int bytes = recv(ss_fd, ss_response, sizeof(ss_response) - 1, 0);
         close(ss_fd);
-        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"SS_DOWN\"}");
-        return;
+        ss_fd = -1;
+        
+        if (bytes <= 0) {
+            pthread_mutex_lock(&ss_mutex);
+            continue;
+        }
+        
+        ss_response[bytes] = '\0';
+
+        if (strstr(ss_response, "\"status\":\"ERR\"")) {
+            pthread_mutex_lock(&ss_mutex);
+            continue;  // Try next SS
+        }
+        
+        // Success! Update round-robin counter for next time
+        next_ss_index = (ss_index + 1) % ss_count;
+        success = 1;
+        pthread_mutex_lock(&ss_mutex);
+        break;
     }
-
-    char ss_request[512];
-    int len = snprintf(ss_request, sizeof(ss_request),
-                       "{\"cmd\":\"CREATE\",\"filename\":\"%s\",\"content\":\"\"}\n",
-                       filename);
-    send(ss_fd, ss_request, len, 0);
-
-    char ss_response[512];
-    int bytes = recv(ss_fd, ss_response, sizeof(ss_response) - 1, 0);
-    close(ss_fd);
-    if (bytes <= 0) {
-        send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"SS_DOWN\"}");
-        return;
-    }
-    ss_response[bytes] = '\0';
-
-    if (strstr(ss_response, "\"status\":\"ERR\"")) {
-        char reason[128] = {0};
-        parse_json_string(ss_response, "reason", reason, sizeof(reason));
-        if (strlen(reason) == 0) strcpy(reason, "UNKNOWN");
-        char err[256];
-        snprintf(err, sizeof(err), "{\"status\":\"ERR\",\"reason\":\"%s\"}", reason);
-        send_response(client_fd, err);
+    
+    pthread_mutex_unlock(&ss_mutex);
+    
+    if (!success) {
+        // All storage servers failed
+        if (strlen(ss_response) > 0 && strstr(ss_response, "\"status\":\"ERR\"")) {
+            char reason[128] = {0};
+            parse_json_string(ss_response, "reason", reason, sizeof(reason));
+            if (strlen(reason) == 0) strcpy(reason, "ALL_SS_FAILED");
+            char err[256];
+            snprintf(err, sizeof(err), "{\"status\":\"ERR\",\"reason\":\"%s\"}", reason);
+            send_response(client_fd, err);
+        } else {
+            send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"ALL_SS_DOWN\"}");
+        }
         return;
     }
 
@@ -930,6 +985,8 @@ void handle_create(int client_fd, const char *request, const char *username) {
     strcpy(file->owner, username);
     strcpy(file->ss_ip, ss_ip);
     file->ss_port = ss_port;
+    file->backup_ss_ip[0] = '\0';  // Initialize backup fields
+    file->backup_ss_port = 0;
     file->access_list = NULL;
     file->active = 1;
     file->created_at = time(NULL);
@@ -939,6 +996,126 @@ void handle_create(int client_fd, const char *request, const char *username) {
     file->words = 0;
     file->chars = 0;
     file->bytes = 0;
+    
+    // Try to create backup on another SS
+    pthread_mutex_lock(&ss_mutex);
+    char debug_log[512];
+    snprintf(debug_log, sizeof(debug_log), "Backup attempt: ss_count=%d for file %s", ss_count, filename);
+    log_message("INFO", debug_log, "0.0.0.0", 0, "system");
+    
+    if (ss_count > 1) {
+        // Find a different SS for backup
+        for (int i = 0; i < ss_count; i++) {
+            snprintf(debug_log, sizeof(debug_log), 
+                    "Checking SS[%d]: active=%d, ip=%s:%d vs primary %s:%d", 
+                    i, storage_servers[i].active, storage_servers[i].ip, 
+                    storage_servers[i].client_port, ss_ip, ss_port);
+            log_message("INFO", debug_log, "0.0.0.0", 0, "system");
+            
+            if (storage_servers[i].active && 
+                (strcmp(storage_servers[i].ip, ss_ip) != 0 || storage_servers[i].client_port != ss_port)) {
+                
+                char backup_ip[INET_ADDRSTRLEN];
+                int backup_port = storage_servers[i].client_port;
+                strcpy(backup_ip, storage_servers[i].ip);
+                
+                snprintf(debug_log, sizeof(debug_log), 
+                        "Attempting backup creation on %s:%d", backup_ip, backup_port);
+                log_message("INFO", debug_log, "0.0.0.0", 0, "system");
+                pthread_mutex_unlock(&ss_mutex);
+                
+                // Try to create backup
+                int backup_fd = socket(AF_INET, SOCK_STREAM, 0);
+                if (backup_fd >= 0) {
+                    struct sockaddr_in backup_addr;
+                    backup_addr.sin_family = AF_INET;
+                    backup_addr.sin_port = htons(backup_port);
+                    inet_pton(AF_INET, backup_ip, &backup_addr.sin_addr);
+                    
+                    if (connect(backup_fd, (struct sockaddr *)&backup_addr, sizeof(backup_addr)) == 0) {
+                        char backup_request[512];
+                        int len = snprintf(backup_request, sizeof(backup_request),
+                                         "{\"cmd\":\"CREATE\",\"filename\":\"%s\",\"content\":\"\"}\n",
+                                         filename);
+                        send(backup_fd, backup_request, len, 0);
+                        
+                        char backup_resp[512];
+                        int bytes = recv(backup_fd, backup_resp, sizeof(backup_resp) - 1, 0);
+                        if (bytes > 0) {
+                            backup_resp[bytes] = '\0';
+                            if (strstr(backup_resp, "\"status\":\"OK\"")) {
+                                strcpy(file->backup_ss_ip, backup_ip);
+                                file->backup_ss_port = backup_port;
+                                
+                                char backup_log[512];
+                                snprintf(backup_log, sizeof(backup_log), 
+                                       "Backup created for %s on SS %s:%d", filename, backup_ip, backup_port);
+                                log_message("INFO", backup_log, "0.0.0.0", 0, "system");
+                            } else if (strstr(backup_resp, "ALREADY_EXISTS")) {
+                                // File exists on backup SS, delete it first then retry
+                                snprintf(debug_log, sizeof(debug_log), 
+                                        "Backup file exists, deleting and retrying");
+                                log_message("INFO", debug_log, "0.0.0.0", 0, "system");
+                                
+                                // Send DELETE command
+                                char delete_req[512];
+                                len = snprintf(delete_req, sizeof(delete_req),
+                                             "{\"cmd\":\"DELETE\",\"filename\":\"%s\"}\n", filename);
+                                send(backup_fd, delete_req, len, 0);
+                                recv(backup_fd, backup_resp, sizeof(backup_resp) - 1, 0);
+                                
+                                // Retry CREATE
+                                len = snprintf(backup_request, sizeof(backup_request),
+                                             "{\"cmd\":\"CREATE\",\"filename\":\"%s\",\"content\":\"\"}\n",
+                                             filename);
+                                send(backup_fd, backup_request, len, 0);
+                                bytes = recv(backup_fd, backup_resp, sizeof(backup_resp) - 1, 0);
+                                
+                                if (bytes > 0) {
+                                    backup_resp[bytes] = '\0';
+                                    if (strstr(backup_resp, "\"status\":\"OK\"")) {
+                                        strcpy(file->backup_ss_ip, backup_ip);
+                                        file->backup_ss_port = backup_port;
+                                        
+                                        char backup_log[512];
+                                        snprintf(backup_log, sizeof(backup_log), 
+                                               "Backup created for %s on SS %s:%d (after cleanup)", 
+                                               filename, backup_ip, backup_port);
+                                        log_message("INFO", backup_log, "0.0.0.0", 0, "system");
+                                    }
+                                }
+                            } else {
+                                snprintf(debug_log, sizeof(debug_log), 
+                                        "Backup failed: response=%s", backup_resp);
+                                log_message("INFO", debug_log, "0.0.0.0", 0, "system");
+                            }
+                        } else {
+                            snprintf(debug_log, sizeof(debug_log), 
+                                    "Backup failed: no response from SS");
+                            log_message("INFO", debug_log, "0.0.0.0", 0, "system");
+                        }
+                        close(backup_fd);
+                    } else {
+                        snprintf(debug_log, sizeof(debug_log), 
+                                "Backup failed: cannot connect to %s:%d", backup_ip, backup_port);
+                        log_message("INFO", debug_log, "0.0.0.0", 0, "system");
+                        close(backup_fd);
+                    }
+                } else {
+                    snprintf(debug_log, sizeof(debug_log), 
+                            "Backup failed: socket creation failed");
+                    log_message("INFO", debug_log, "0.0.0.0", 0, "system");
+                }
+                pthread_mutex_lock(&ss_mutex);
+                break;
+            }
+        }
+    } else {
+        snprintf(debug_log, sizeof(debug_log), 
+                "Backup skipped: only %d storage server(s) available", ss_count);
+        log_message("INFO", debug_log, "0.0.0.0", 0, "system");
+    }
+    pthread_mutex_unlock(&ss_mutex);
 
     pthread_mutex_lock(&files_mutex);
     if (lookup_file(filename)) {
@@ -956,7 +1133,7 @@ void handle_create(int client_fd, const char *request, const char *username) {
              ss_ip, ss_port);
 
     char log_msg[512];
-    snprintf(log_msg, sizeof(log_msg), "File created: %s by %s", filename, username);
+    snprintf(log_msg, sizeof(log_msg), "File created: %s by %s on SS %s:%d", filename, username, ss_ip, ss_port);
     log_message("INFO", log_msg, "0.0.0.0", 0, username);
 
     save_metadata();
@@ -1177,15 +1354,55 @@ void handle_file_operation(int client_fd, const char *request, const char *usern
         file->last_modified = time(NULL);
     }
     
+    // Check if primary SS is active, if not use backup
+    char *ss_ip_to_use = file->ss_ip;
+    int ss_port_to_use = file->ss_port;
+    int using_backup = 0;
+    
+    // Check if primary SS is alive by trying to connect
+    int primary_alive = 0;
+    int test_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (test_fd >= 0) {
+        struct sockaddr_in test_addr;
+        test_addr.sin_family = AF_INET;
+        test_addr.sin_port = htons(file->ss_port);
+        inet_pton(AF_INET, file->ss_ip, &test_addr.sin_addr);
+        
+        // Set socket timeout to avoid long delays
+        struct timeval timeout;
+        timeout.tv_sec = 1;
+        timeout.tv_usec = 0;
+        setsockopt(test_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        setsockopt(test_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+        
+        if (connect(test_fd, (struct sockaddr *)&test_addr, sizeof(test_addr)) == 0) {
+            primary_alive = 1;
+        }
+        close(test_fd);
+    }
+    
+    // If primary is dead and backup exists, use backup
+    if (!primary_alive && file->backup_ss_ip[0] != '\0' && file->backup_ss_port != 0) {
+        ss_ip_to_use = file->backup_ss_ip;
+        ss_port_to_use = file->backup_ss_port;
+        using_backup = 1;
+        
+        char log_msg[512];
+        snprintf(log_msg, sizeof(log_msg), "Primary SS down for %s, using backup %s:%d", 
+                 filename, ss_ip_to_use, ss_port_to_use);
+        log_message("INFO", log_msg, "0.0.0.0", 0, username);
+    }
+    
     // Return SS information
     char response[256];
     snprintf(response, sizeof(response),
             "{\"status\":\"OK\",\"ss_ip\":\"%s\",\"ss_port\":%d}",
-            file->ss_ip, file->ss_port);
+            ss_ip_to_use, ss_port_to_use);
     
     char log_msg[512];
-    snprintf(log_msg, sizeof(log_msg), "%s operation: %s by %s (SS: %s:%d)", 
-             cmd, filename, username, file->ss_ip, file->ss_port);
+    snprintf(log_msg, sizeof(log_msg), "%s operation: %s by %s (SS: %s:%d%s)", 
+             cmd, filename, username, ss_ip_to_use, ss_port_to_use,
+             using_backup ? " [BACKUP]" : "");
     log_message("INFO", log_msg, "0.0.0.0", 0, username);
     
     pthread_mutex_unlock(&files_mutex);
@@ -1222,12 +1439,15 @@ void handle_delete(int client_fd, const char *request, const char *username) {
     
     // Save SS info before unlocking
     char ss_ip[INET_ADDRSTRLEN];
+    char backup_ss_ip[INET_ADDRSTRLEN];
     int ss_port = file->ss_port;
+    int backup_ss_port = file->backup_ss_port;
     strcpy(ss_ip, file->ss_ip);
+    strcpy(backup_ss_ip, file->backup_ss_ip);
     
     pthread_mutex_unlock(&files_mutex);
     
-    // Forward DELETE to SS
+    // Forward DELETE to primary SS
     int ss_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (ss_fd >= 0) {
         struct sockaddr_in ss_addr;
@@ -1247,6 +1467,30 @@ void handle_delete(int client_fd, const char *request, const char *username) {
             recv(ss_fd, ss_response, sizeof(ss_response) - 1, 0);
         }
         close(ss_fd);
+    }
+    
+    // Forward DELETE to backup SS if it exists
+    if (backup_ss_ip[0] != '\0' && backup_ss_port != 0) {
+        int backup_fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (backup_fd >= 0) {
+            struct sockaddr_in backup_addr;
+            backup_addr.sin_family = AF_INET;
+            backup_addr.sin_port = htons(backup_ss_port);
+            inet_pton(AF_INET, backup_ss_ip, &backup_addr.sin_addr);
+            
+            if (connect(backup_fd, (struct sockaddr *)&backup_addr, sizeof(backup_addr)) == 0) {
+                char backup_request[512];
+                snprintf(backup_request, sizeof(backup_request),
+                         "{\"cmd\":\"DELETE\",\"filename\":\"%s\"}\n",
+                         filename);
+                send(backup_fd, backup_request, strlen(backup_request), 0);
+                
+                // Wait for response (optional)
+                char backup_response[BUFFER_SIZE];
+                recv(backup_fd, backup_response, sizeof(backup_response) - 1, 0);
+            }
+            close(backup_fd);
+        }
     }
     
     char log_msg[512];
@@ -1495,18 +1739,17 @@ int parse_json_int(const char *json, const char *key) {
 }
 
 void save_metadata() {
-    FILE *fp = fopen("name_server/metadata_store.json", "w");
+    FILE *fp = fopen(METADATA_FILE, "w");
     if (!fp) return;
     
     fprintf(fp, "{\n  \"users\": [");
 
     int first = 1;
     for (int i = 0; i < client_count; i++) {
-        if (clients[i].active) {
-            if (!first) fprintf(fp, ",");
-            first = 0;
-            fprintf(fp, "\"%s\"", clients[i].username);
-        }
+        // Save ALL registered users, not just active ones
+        if (!first) fprintf(fp, ",");
+        first = 0;
+        fprintf(fp, "\"%s\"", clients[i].username);
     }
 
     fprintf(fp, "],\n  \"files\": {\n");
@@ -1533,8 +1776,8 @@ void save_metadata() {
                 tm_info = localtime(&file->last_accessed);
                 strftime(accessed_str, sizeof(accessed_str), "%Y-%m-%d %H:%M:%S", tm_info);
 
-                fprintf(fp, "    \"%s\": {\"owner\": \"%s\", \"ss_ip\": \"%s\", \"ss_port\": %d, \"created_at\": \"%s\", \"last_modified\": \"%s\", \"last_accessed\": \"%s\", \"last_accessed_by\": \"%s\", \"words\": %d, \"chars\": %d, \"bytes\": %d, \"access\": [",
-                        file->filename, file->owner, file->ss_ip, file->ss_port, created_str, modified_str, accessed_str, file->last_accessed_by, file->words, file->chars, file->bytes);
+                fprintf(fp, "    \"%s\": {\"owner\": \"%s\", \"ss_ip\": \"%s\", \"ss_port\": %d, \"backup_ss_ip\": \"%s\", \"backup_ss_port\": %d, \"created_at\": \"%s\", \"last_modified\": \"%s\", \"last_accessed\": \"%s\", \"last_accessed_by\": \"%s\", \"words\": %d, \"chars\": %d, \"bytes\": %d, \"access\": [",
+                        file->filename, file->owner, file->ss_ip, file->ss_port, file->backup_ss_ip, file->backup_ss_port, created_str, modified_str, accessed_str, file->last_accessed_by, file->words, file->chars, file->bytes);
 
                 AccessEntry *entry = file->access_list;
                 int first_access = 1;
@@ -1558,7 +1801,7 @@ void save_metadata() {
 }
 
 void load_metadata() {
-    FILE *fp = fopen("name_server/metadata_store.json", "r");
+    FILE *fp = fopen(METADATA_FILE, "r");
     if (!fp) {
         return;
     }
@@ -1583,6 +1826,39 @@ void load_metadata() {
     size_t read_bytes = fread(json, 1, (size_t)size, fp);
     fclose(fp);
     json[read_bytes] = '\0';
+
+    // Load users
+    const char *users_section = strstr(json, "\"users\"");
+    if (users_section) {
+        const char *array_start = strchr(users_section, '[');
+        if (array_start) {
+            const char *cursor = array_start + 1;
+            client_count = 0;
+            
+            while (*cursor && client_count < MAX_CLIENTS) {
+                while (*cursor && (isspace((unsigned char)*cursor) || *cursor == ',')) cursor++;
+                if (*cursor == ']' || *cursor == '\0') break;
+                
+                if (*cursor == '"') {
+                    cursor++;
+                    const char *name_end = strchr(cursor, '"');
+                    if (name_end) {
+                        size_t name_len = (size_t)(name_end - cursor);
+                        if (name_len >= MAX_USERNAME) name_len = MAX_USERNAME - 1;
+                        memcpy(clients[client_count].username, cursor, name_len);
+                        clients[client_count].username[name_len] = '\0';
+                        clients[client_count].active = 0;  // Not currently connected
+                        client_count++;
+                        cursor = name_end + 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    cursor++;
+                }
+            }
+        }
+    }
 
     const char *files_section = strstr(json, "\"files\"");
     if (files_section) {
@@ -1631,6 +1907,8 @@ void load_metadata() {
                 parse_json_string(entry_buf, "owner", file->owner, sizeof(file->owner));
                 parse_json_string(entry_buf, "ss_ip", file->ss_ip, sizeof(file->ss_ip));
                 file->ss_port = parse_json_int(entry_buf, "ss_port");
+                parse_json_string(entry_buf, "backup_ss_ip", file->backup_ss_ip, sizeof(file->backup_ss_ip));
+                file->backup_ss_port = parse_json_int(entry_buf, "backup_ss_port");
                 file->active = 1;
                 
                 // Parse timestamps if available, otherwise use current time
