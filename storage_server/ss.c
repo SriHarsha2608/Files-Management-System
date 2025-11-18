@@ -12,8 +12,8 @@
 #include <stdbool.h>
 #include <time.h>
 
-#define DATA_DIR "./data/"
-#define SNAP_DIR "./snapshots/"
+#define DATA_DIR "./storage_server/data/"
+#define SNAP_DIR "./storage_server/snapshots/"
 #define NM_IP "127.0.0.1"
 #define NM_PORT 9000
 #define MAX_FILENAME 256
@@ -137,15 +137,15 @@ static void init_logging(void) {
         return;
     }
 
-    mkdir("logs", 0755);
+    mkdir("storage_server/logs", 0755);
 
     time_t now = time(NULL);
     struct tm *tm_info = localtime(&now);
     char filename[256];
     if (tm_info) {
-        strftime(filename, sizeof(filename), "logs/ss_%Y%m%d_%H%M%S.log", tm_info);
+        strftime(filename, sizeof(filename), "storage_server/logs/ss_%Y%m%d_%H%M%S.log", tm_info);
     } else {
-        snprintf(filename, sizeof(filename), "logs/ss.log");
+        snprintf(filename, sizeof(filename), "storage_server/logs/ss.log");
     }
 
     g_log_file = fopen(filename, "a");

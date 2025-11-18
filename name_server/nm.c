@@ -275,13 +275,13 @@ int main() {
 
 void init_name_server() {
     // Create logs directory if it doesn't exist
-    mkdir("logs", 0755);
+    mkdir("name_server/logs", 0755);
     
     // Open log file
     char log_filename[256];
     time_t now = time(NULL);
     struct tm *t = localtime(&now);
-    snprintf(log_filename, sizeof(log_filename), "logs/nm_%04d%02d%02d_%02d%02d%02d.log",
+    snprintf(log_filename, sizeof(log_filename), "name_server/logs/nm_%04d%02d%02d_%02d%02d%02d.log",
              t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
              t->tm_hour, t->tm_min, t->tm_sec);
     

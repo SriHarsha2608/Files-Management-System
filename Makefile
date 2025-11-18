@@ -33,8 +33,9 @@ ss: $(SS_BIN)
 
 clean:
 	rm -f $(CLIENT_BIN) $(NM_BIN) $(SS_BIN)
-	rm -rf logs/
-
+	rm -rf $(NM_DIR)/logs/
+	rm -rf $(SS_DIR)/logs/
+	
 run-nm:
 	./$(NM_BIN)
 
