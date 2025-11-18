@@ -310,10 +310,27 @@ void parse_json_string(const char *json, const char *key, char *value, int max_l
         }
         
         if (*end == '"') {
-            int len = end - pos;
-            if (len >= max_len) len = max_len - 1;
-            strncpy(value, pos, len);
-            value[len] = '\0';
+            // Unescape the string while copying
+            int idx = 0;
+            const char *p = pos;
+            while (p < end && idx < max_len - 1) {
+                if (*p == '\\' && (p + 1) < end) {
+                    p++; // Skip the backslash
+                    switch (*p) {
+                        case 'n':  value[idx++] = '\n'; break;
+                        case 'r':  value[idx++] = '\r'; break;
+                        case 't':  value[idx++] = '\t'; break;
+                        case '\\': value[idx++] = '\\'; break;
+                        case '"':  value[idx++] = '"'; break;
+                        case '/':  value[idx++] = '/'; break;
+                        default:   value[idx++] = *p; break;
+                    }
+                    p++;
+                } else {
+                    value[idx++] = *p++;
+                }
+            }
+            value[idx] = '\0';
         }
     }
 }
@@ -843,76 +860,122 @@ void handle_write(const char *filename, int sentence_index) {
         int word_index;
         char content[512];
         char index_token[32];
-        if (sscanf(input, "%31s %[^\n]", index_token, content) == 2) {
-            int replace_word = 0;
-            size_t token_len = strlen(index_token);
-            
-            // Check if index_token ends with '!' (replace mode indicator)
-            // Only treat '!' as replace flag if ALL other characters are digits
-            int all_digits_before = 1;
-            for (size_t i = 0; i < token_len - 1; i++) {
-                if (!isdigit((unsigned char)index_token[i])) {
-                    all_digits_before = 0;
-                    break;
-                }
-            }
-            
-            if (token_len > 1 && index_token[token_len - 1] == '!' && all_digits_before) {
-                replace_word = 1;
-                index_token[token_len - 1] = '\0';
-                token_len--;
-            }
-
-            if (token_len == 0) {
-                printf("Invalid index.\n");
-                printf("Client: ");
-                continue;
-            }
-
-            int valid_index = 1;
-            for (size_t i = 0; i < token_len; i++) {
-                if (!isdigit((unsigned char)index_token[i])) {
-                    valid_index = 0;
-                    break;
-                }
-            }
-
-            if (!valid_index) {
-                printf("Invalid index.\n");
-                printf("Client: ");
-                continue;
-            }
-
-            word_index = atoi(index_token);
-
-            char update[1024];
-            if (replace_word) {
-                snprintf(update, sizeof(update),
-                         "{\"cmd\":\"UPDATE\",\"word_index\":%d,\"content\":\"%s\",\"mode\":\"replace\"}",
-                         word_index, content);
-            } else {
-                snprintf(update, sizeof(update),
-                         "{\"cmd\":\"UPDATE\",\"word_index\":%d,\"content\":\"%s\"}",
-                         word_index, content);
-            }
-
-            send_message(ss_fd, update);
-            ss_response = receive_message(ss_fd);
-            if (ss_response) {
-                if (strstr(ss_response, "\"status\":\"ERR\"")) {
-                    char reason[128] = {0};
-                    parse_json_string(ss_response, "reason", reason, sizeof(reason));
-                    printf("Update Failed: %s\n", reason);
-                } else {
-                    printf("Update acknowledged.\n");
-                }
-                free(ss_response);
-            } else {
-                printf("Update Failed: No response from server\n");
+        
+        // First, find the first space to separate index from content
+        const char *space_pos = strchr(input, ' ');
+        if (!space_pos || space_pos == input) {
+            printf("Invalid input. Use '<index>[!] <words>'.\n");
+            printf("Client: ");
+            continue;
+        }
+        
+        // Extract index token
+        size_t idx_len = (size_t)(space_pos - input);
+        if (idx_len >= sizeof(index_token)) {
+            printf("Invalid input. Use '<index>[!] <words>'.\n");
+            printf("Client: ");
+            continue;
+        }
+        memcpy(index_token, input, idx_len);
+        index_token[idx_len] = '\0';
+        
+        // Extract content (everything after the first space)
+        const char *content_start = space_pos + 1;
+        strncpy(content, content_start, sizeof(content) - 1);
+        content[sizeof(content) - 1] = '\0';
+        
+        // Check for replace mode (!)
+        int replace_word = 0;
+        size_t token_len = strlen(index_token);
+        
+        // Only treat '!' as replace flag if ALL other characters are digits
+        int all_digits_before = 1;
+        for (size_t i = 0; i < token_len - 1; i++) {
+            if (!isdigit((unsigned char)index_token[i])) {
+                all_digits_before = 0;
                 break;
             }
-        } else {
+        }
+        
+        if (token_len > 1 && index_token[token_len - 1] == '!' && all_digits_before) {
+            replace_word = 1;
+            index_token[token_len - 1] = '\0';
+            token_len--;
+        }
+
+        if (token_len == 0) {
             printf("Invalid input. Use '<index>[!] <words>'.\n");
+            printf("Client: ");
+            continue;
+        }
+
+        int valid_index = 1;
+        for (size_t i = 0; i < token_len; i++) {
+            if (!isdigit((unsigned char)index_token[i])) {
+                valid_index = 0;
+                break;
+            }
+        }
+
+        if (!valid_index) {
+            printf("Invalid input. Use '<index>[!] <words>'.\n");
+            printf("Client: ");
+            continue;
+        }
+
+        word_index = atoi(index_token);
+        
+        // Escape the content for JSON
+        char escaped_content[1024];
+        size_t j = 0;
+        for (size_t i = 0; i < strlen(content) && j < sizeof(escaped_content) - 2; i++) {
+            char ch = content[i];
+            if (ch == '\\') {
+                escaped_content[j++] = '\\';
+                escaped_content[j++] = '\\';
+            } else if (ch == '"') {
+                escaped_content[j++] = '\\';
+                escaped_content[j++] = '"';
+            } else if (ch == '\n') {
+                escaped_content[j++] = '\\';
+                escaped_content[j++] = 'n';
+            } else if (ch == '\r') {
+                escaped_content[j++] = '\\';
+                escaped_content[j++] = 'r';
+            } else if (ch == '\t') {
+                escaped_content[j++] = '\\';
+                escaped_content[j++] = 't';
+            } else {
+                escaped_content[j++] = ch;
+            }
+        }
+        escaped_content[j] = '\0';
+
+        char update[2048];
+        if (replace_word) {
+            snprintf(update, sizeof(update),
+                     "{\"cmd\":\"UPDATE\",\"word_index\":%d,\"content\":\"%s\",\"mode\":\"replace\"}",
+                     word_index, escaped_content);
+        } else {
+            snprintf(update, sizeof(update),
+                     "{\"cmd\":\"UPDATE\",\"word_index\":%d,\"content\":\"%s\"}",
+                     word_index, escaped_content);
+        }
+
+        send_message(ss_fd, update);
+        ss_response = receive_message(ss_fd);
+        if (ss_response) {
+            if (strstr(ss_response, "\"status\":\"ERR\"")) {
+                char reason[128] = {0};
+                parse_json_string(ss_response, "reason", reason, sizeof(reason));
+                printf("Update Failed: %s\n", reason);
+            } else {
+                printf("Update acknowledged.\n");
+            }
+            free(ss_response);
+        } else {
+            printf("Update Failed: No response from server\n");
+            break;
         }
         
         printf("Client: ");
@@ -1177,6 +1240,12 @@ void handle_exec(const char *filename) {
             for (int i = 0; i < (int)strlen(output) && j < BUFFER_SIZE - 1; i++) {
                 if (output[i] == '\\' && output[i+1] == 'n') {
                     unescaped[j++] = '\n';
+                    i++;
+                } else if (output[i] == '\\' && output[i+1] == 'r') {
+                    unescaped[j++] = '\r';
+                    i++;
+                } else if (output[i] == '\\' && output[i+1] == 't') {
+                    unescaped[j++] = '\t';
                     i++;
                 } else if (output[i] == '\\' && output[i+1] == '\\') {
                     unescaped[j++] = '\\';

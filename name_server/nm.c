@@ -1339,9 +1339,34 @@ void handle_exec(int client_fd, const char *request, const char *username) {
         return;
     }
     
+    // Unescape the content (convert \n to actual newlines, etc.)
+    char unescaped_content[BUFFER_SIZE];
+    int j = 0;
+    for (int i = 0; i < (int)strlen(content) && j < BUFFER_SIZE - 1; i++) {
+        if (content[i] == '\\' && content[i+1] == 'n') {
+            unescaped_content[j++] = '\n';
+            i++;
+        } else if (content[i] == '\\' && content[i+1] == 'r') {
+            unescaped_content[j++] = '\r';
+            i++;
+        } else if (content[i] == '\\' && content[i+1] == 't') {
+            unescaped_content[j++] = '\t';
+            i++;
+        } else if (content[i] == '\\' && content[i+1] == '\\') {
+            unescaped_content[j++] = '\\';
+            i++;
+        } else if (content[i] == '\\' && content[i+1] == '"') {
+            unescaped_content[j++] = '"';
+            i++;
+        } else {
+            unescaped_content[j++] = content[i];
+        }
+    }
+    unescaped_content[j] = '\0';
+    
     // Execute commands and capture output
     char exec_output[BUFFER_SIZE * 2] = {0};
-    FILE *pipe = popen(content, "r");
+    FILE *pipe = popen(unescaped_content, "r");
     if (!pipe) {
         send_response(client_fd, "{\"status\":\"ERR\",\"reason\":\"EXEC_FAILED\"}");
         return;
@@ -1358,22 +1383,28 @@ void handle_exec(int client_fd, const char *request, const char *username) {
     
     // Escape output for JSON (simple escape for quotes and newlines)
     char escaped_output[BUFFER_SIZE * 2];
-    int j = 0;
-    for (int i = 0; i < (int)strlen(exec_output) && j < (int)sizeof(escaped_output) - 2; i++) {
+    int k = 0;
+    for (int i = 0; i < (int)strlen(exec_output) && k < (int)sizeof(escaped_output) - 2; i++) {
         if (exec_output[i] == '"') {
-            escaped_output[j++] = '\\';
-            escaped_output[j++] = '"';
+            escaped_output[k++] = '\\';
+            escaped_output[k++] = '"';
         } else if (exec_output[i] == '\n') {
-            escaped_output[j++] = '\\';
-            escaped_output[j++] = 'n';
+            escaped_output[k++] = '\\';
+            escaped_output[k++] = 'n';
+        } else if (exec_output[i] == '\r') {
+            escaped_output[k++] = '\\';
+            escaped_output[k++] = 'r';
+        } else if (exec_output[i] == '\t') {
+            escaped_output[k++] = '\\';
+            escaped_output[k++] = 't';
         } else if (exec_output[i] == '\\') {
-            escaped_output[j++] = '\\';
-            escaped_output[j++] = '\\';
+            escaped_output[k++] = '\\';
+            escaped_output[k++] = '\\';
         } else {
-            escaped_output[j++] = exec_output[i];
+            escaped_output[k++] = exec_output[i];
         }
     }
-    escaped_output[j] = '\0';
+    escaped_output[k] = '\0';
     
     // Send response with output
     char response[BUFFER_SIZE * 3];

@@ -319,15 +319,25 @@ static int json_get_string(const char *json, const char *key, char *out, size_t 
     }
     if (*p != '"') return 0;
 
-    size_t len = (size_t)(p - start);
-    if (len >= out_size) len = out_size - 1;
+    // Now unescape the string properly
     size_t idx = 0;
     p = start;
-    while (idx < len && *p) {
+    while (*p && *p != '"' && idx < out_size - 1) {
         if (*p == '\\' && *(p + 1)) {
+            p++; // Skip the backslash
+            switch (*p) {
+                case 'n':  out[idx++] = '\n'; break;
+                case 'r':  out[idx++] = '\r'; break;
+                case 't':  out[idx++] = '\t'; break;
+                case '\\': out[idx++] = '\\'; break;
+                case '"':  out[idx++] = '"'; break;
+                case '/':  out[idx++] = '/'; break;
+                default:   out[idx++] = *p; break; // Keep other escaped chars as-is
+            }
             p++;
+        } else {
+            out[idx++] = *p++;
         }
-        out[idx++] = *p++;
     }
     out[idx] = '\0';
     return 1;
@@ -548,6 +558,15 @@ static int split_sentence_into_words(const char *sentence, char ***out_words, in
         token = end;
     }
 
+    // Remove trailing punctuation from the last word if it matches the sentence punctuation
+    if (count > 0 && punct != 0) {
+        char *last_word = words[count - 1];
+        size_t last_len = strlen(last_word);
+        if (last_len > 0 && last_word[last_len - 1] == punct) {
+            last_word[last_len - 1] = '\0';
+        }
+    }
+
     free(copy);
     *out_words = words;
     *out_count = count;
@@ -617,7 +636,8 @@ static char *join_sentences(char **sentences, int count) {
 static void refresh_trailing_punctuation(WriteSession *session) {
     if (!session) return;
 
-    session->trailing_punct = 0;
+    // Check if the last word has punctuation attached
+    // Only update trailing_punct if we find one, don't reset to 0
     while (session->word_count > 0) {
         char *last = session->words[session->word_count - 1];
         if (!last) {
@@ -637,6 +657,7 @@ static void refresh_trailing_punctuation(WriteSession *session) {
         if (ch == '.' || ch == '!' || ch == '?') {
             session->trailing_punct = ch;
         }
+        // Don't reset to 0 - preserve original sentence punctuation
         break;
     }
 }
@@ -965,17 +986,44 @@ static void handle_write_begin(int client, const char *filename, int sentence_in
         return;
     }
 
-    if (sentence_index > sentence_count) {
-        free_string_array(sentences, sentence_count);
-        free(content);
-        send_error(client, "INVALID_INDEX");
-        return;
-    }
-
     int requested_index = sentence_index;
     bool append_mode = false;
 
-    if (sentence_index == sentence_count) {
+    // Handle empty file case - allow writing to index 0
+    if (sentence_count == 0 && sentence_index == 0) {
+        append_mode = true;
+        char **tmp = (char **)realloc(sentences, sizeof(char *) * 1);
+        if (!tmp) {
+            free_string_array(sentences, sentence_count);
+            free(content);
+            send_error(client, "UNKNOWN");
+            return;
+        }
+        sentences = tmp;
+        sentences[0] = strdup("");
+        if (!sentences[0]) {
+            free_string_array(sentences, sentence_count);
+            free(content);
+            send_error(client, "UNKNOWN");
+            return;
+        }
+        sentence_count = 1;
+    }
+    // For non-empty files, check if we're trying to add a new sentence
+    else if (sentence_index == sentence_count) {
+        // Check if the previous sentence ends with proper punctuation
+        if (sentence_count > 0) {
+            const char *prev_sentence = sentences[sentence_count - 1];
+            size_t len = strlen(prev_sentence);
+            if (len == 0 || (prev_sentence[len - 1] != '.' && prev_sentence[len - 1] != '!' && prev_sentence[len - 1] != '?')) {
+                free_string_array(sentences, sentence_count);
+                free(content);
+                send_error(client, "INVALID_INDEX");
+                return;
+            }
+        }
+        
+        // Previous sentence has proper punctuation, allow adding new sentence
         append_mode = true;
         char **tmp = (char **)realloc(sentences, sizeof(char *) * (sentence_count + 1));
         if (!tmp) {
@@ -993,6 +1041,20 @@ static void handle_write_begin(int client, const char *filename, int sentence_in
             return;
         }
         sentence_count++;
+    }
+    // Reject if index is beyond the next possible sentence
+    else if (sentence_index > sentence_count) {
+        free_string_array(sentences, sentence_count);
+        free(content);
+        send_error(client, "INVALID_INDEX");
+        return;
+    }
+    // Reject if trying to edit beyond existing sentences (and not adding new one)
+    else if (sentence_index >= sentence_count) {
+        free_string_array(sentences, sentence_count);
+        free(content);
+        send_error(client, "INVALID_INDEX");
+        return;
     }
 
     int slot = acquire_sentence_lock(filename, sentence_index, client);
@@ -1053,38 +1115,107 @@ static void handle_update(int client, int word_index, const char *content, Write
         return;
     }
 
-    if (replace_word) {
-        if (word_index >= session->word_count) {
-            send_error(client, "INVALID_INDEX");
-            return;
-        }
-    } else {
-        if (word_index > session->word_count) {
-            send_error(client, "INVALID_INDEX");
-            return;
-        }
-    }
-
     if (!content) content = "";
-    char *replacement = strdup(content);
-    if (!replacement) {
+    
+    // Split content into individual words
+    char **new_words = NULL;
+    int new_word_count = 0;
+    int new_word_capacity = 0;
+    char content_punct = 0;
+    
+    if (!split_sentence_into_words(content, &new_words, &new_word_count, &new_word_capacity, &content_punct)) {
         send_error(client, "UNKNOWN");
+        return;
+    }
+    
+    // If the content has punctuation, update the session's trailing punctuation
+    if (content_punct != 0) {
+        session->trailing_punct = content_punct;
+    }
+    
+    // If no words parsed from content, treat as empty
+    if (new_word_count == 0 && !replace_word) {
+        free_string_array(new_words, new_word_count);
+        send_error(client, "BAD_REQUEST");
         return;
     }
 
     if (replace_word) {
-        free(session->words[word_index]);
-        session->words[word_index] = replacement;
-    } else {
-        int target_count = session->word_count + 1;
-        int new_capacity = session->word_capacity > 0 ? session->word_capacity : 4;
-        while (target_count > new_capacity) {
-            new_capacity *= 2;
+        // Replace mode: replace one word with the new words
+        if (word_index >= session->word_count) {
+            free_string_array(new_words, new_word_count);
+            send_error(client, "INVALID_INDEX");
+            return;
         }
-        if (new_capacity != session->word_capacity) {
+        
+        // Calculate new total word count
+        int new_total = session->word_count - 1 + new_word_count;
+        int required_capacity = new_total;
+        
+        // Expand capacity if needed
+        if (required_capacity > session->word_capacity) {
+            int new_capacity = session->word_capacity > 0 ? session->word_capacity : 4;
+            while (new_capacity < required_capacity) {
+                new_capacity *= 2;
+            }
             char **tmp = realloc(session->words, sizeof(char *) * new_capacity);
             if (!tmp) {
-                free(replacement);
+                free_string_array(new_words, new_word_count);
+                send_error(client, "UNKNOWN");
+                return;
+            }
+            session->words = tmp;
+            session->word_capacity = new_capacity;
+        }
+        
+        // Free the old word being replaced
+        free(session->words[word_index]);
+        
+        if (new_word_count == 1) {
+            // Simple replacement
+            session->words[word_index] = new_words[0];
+            free(new_words);
+        } else if (new_word_count == 0) {
+            // Remove the word (shift left)
+            memmove(&session->words[word_index],
+                    &session->words[word_index + 1],
+                    sizeof(char *) * (session->word_count - word_index - 1));
+            session->word_count--;
+            free(new_words);
+        } else {
+            // Replace with multiple words
+            // Shift right to make space
+            memmove(&session->words[word_index + new_word_count],
+                    &session->words[word_index + 1],
+                    sizeof(char *) * (session->word_count - word_index - 1));
+            
+            // Insert new words
+            for (int i = 0; i < new_word_count; i++) {
+                session->words[word_index + i] = new_words[i];
+            }
+            session->word_count = new_total;
+            free(new_words);
+        }
+    } else {
+        // Insert mode: insert new words at the specified position
+        if (word_index > session->word_count) {
+            free_string_array(new_words, new_word_count);
+            send_error(client, "INVALID_INDEX");
+            return;
+        }
+        
+        int new_total = session->word_count + new_word_count;
+        int required_capacity = new_total;
+        
+        // Expand capacity if needed
+        if (required_capacity > session->word_capacity) {
+            int new_capacity = session->word_capacity > 0 ? session->word_capacity : 4;
+            while (new_capacity < required_capacity) {
+                new_capacity *= 2;
+            }
+            char **tmp = realloc(session->words, sizeof(char *) * new_capacity);
+            if (!tmp) {
+                free_string_array(new_words, new_word_count);
                 send_error(client, "UNKNOWN");
                 return;
             }
@@ -1092,15 +1223,19 @@ static void handle_update(int client, int word_index, const char *content, Write
             session->word_capacity = new_capacity;
         }
 
-        if (word_index == session->word_count) {
-            session->words[session->word_count++] = replacement;
-        } else {
-            memmove(&session->words[word_index + 1],
+        // Shift existing words to make room
+        if (word_index < session->word_count) {
+            memmove(&session->words[word_index + new_word_count],
                     &session->words[word_index],
                     sizeof(char *) * (session->word_count - word_index));
-            session->words[word_index] = replacement;
-            session->word_count++;
         }
+        
+        // Insert new words
+        for (int i = 0; i < new_word_count; i++) {
+            session->words[word_index + i] = new_words[i];
+        }
+        session->word_count = new_total;
+        free(new_words);
     }
 
     refresh_trailing_punctuation(session);
