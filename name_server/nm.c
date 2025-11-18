@@ -79,6 +79,9 @@ struct FileMetadata {
     time_t last_modified;
     time_t last_accessed;
     char last_accessed_by[MAX_USERNAME];
+    int words;
+    int chars;
+    int bytes;
 };
 
 typedef struct HashNode {
@@ -776,45 +779,36 @@ void handle_view(int client_fd, const char *request, const char *username) {
                     if (!first) strcat(response, ",");
                     first = 0;
                     
-                    int words = 0;
-                    int chars = 0;
-                    int bytes = 0;
-                    int file_exists = request_file_stats(file->ss_ip, file->ss_port, file->filename, &words, &chars, &bytes);
+                    // Start with cached stats
+                    int words = file->words;
+                    int chars = file->chars;
+                    int bytes = file->bytes;
+                    
+                    // Try to get fresh stats from SS, update if successful
+                    int temp_words = 0, temp_chars = 0, temp_bytes = 0;
+                    if (request_file_stats(file->ss_ip, file->ss_port, file->filename, &temp_words, &temp_chars, &temp_bytes)) {
+                        words = temp_words;
+                        chars = temp_chars;
+                        bytes = temp_bytes;
+                        file->words = words;
+                        file->chars = chars;
+                        file->bytes = bytes;
+                    }
 
                     if (show_details) {
-                        if (file_exists) {
-                            char entry[512];
-                            struct tm *tm_info = localtime(&file->last_accessed);
-                            char timestamp[32];
-                            strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M", tm_info);
+                        char entry[512];
+                        struct tm *tm_info = localtime(&file->last_accessed);
+                        char timestamp[32];
+                        strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M", tm_info);
 
-                            snprintf(entry, sizeof(entry),
-                                    "{\"filename\":\"%s\",\"owner\":\"%s\",\"words\":%d,\"chars\":%d,\"bytes\":%d,\"last_accessed\":\"%s\"}",
-                                    file->filename, file->owner, words, chars, bytes, timestamp);
-                            strcat(response, entry);
-                        } else {
-                            if (!first) {
-                                size_t len = strlen(response);
-                                if (len > 0 && response[len - 1] == ',') {
-                                    response[len - 1] = '\0';
-                                }
-                            }
-                            first = 1;
-                        }
+                        snprintf(entry, sizeof(entry),
+                                "{\"filename\":\"%s\",\"owner\":\"%s\",\"words\":%d,\"chars\":%d,\"bytes\":%d,\"last_accessed\":\"%s\"}",
+                                file->filename, file->owner, words, chars, bytes, timestamp);
+                        strcat(response, entry);
                     } else {
-                        if (file_exists) {
-                            char entry[300];
-                            snprintf(entry, sizeof(entry), "\"%s\"", file->filename);
-                            strcat(response, entry);
-                        } else {
-                            if (!first) {
-                                size_t len = strlen(response);
-                                if (len > 0 && response[len - 1] == ',') {
-                                    response[len - 1] = '\0';
-                                }
-                            }
-                            first = 1;
-                        }
+                        char entry[300];
+                        snprintf(entry, sizeof(entry), "\"%s\"", file->filename);
+                        strcat(response, entry);
                     }
                 }
             }
@@ -942,6 +936,9 @@ void handle_create(int client_fd, const char *request, const char *username) {
     file->last_modified = file->created_at;
     file->last_accessed = file->created_at;
     strcpy(file->last_accessed_by, username);
+    file->words = 0;
+    file->chars = 0;
+    file->bytes = 0;
 
     pthread_mutex_lock(&files_mutex);
     if (lookup_file(filename)) {
@@ -1016,13 +1013,29 @@ void handle_info(int client_fd, const char *request, const char *username) {
     strcpy(file_owner, file->owner);
     strcpy(file_ss_ip, file->ss_ip);
     strcpy(last_accessed_by, file->last_accessed_by);
+    
+    // Get cached stats
+    int words = file->words;
+    int chars = file->chars;
+    int bytes = file->bytes;
 
     pthread_mutex_unlock(&files_mutex);
 
-    int words = 0;
-    int chars = 0;
-    int bytes = 0;
-    request_file_stats(file_ss_ip, file_ss_port, filename, &words, &chars, &bytes);
+    // Try to get fresh stats from SS, update cache if successful
+    int temp_words = 0, temp_chars = 0, temp_bytes = 0;
+    if (request_file_stats(file_ss_ip, file_ss_port, filename, &temp_words, &temp_chars, &temp_bytes)) {
+        words = temp_words;
+        chars = temp_chars;
+        bytes = temp_bytes;
+        
+        // Update cache
+        pthread_mutex_lock(&files_mutex);
+        file->words = words;
+        file->chars = chars;
+        file->bytes = bytes;
+        pthread_mutex_unlock(&files_mutex);
+        save_metadata();
+    }
 
     char response[BUFFER_SIZE];
     snprintf(response, sizeof(response),
@@ -1520,8 +1533,8 @@ void save_metadata() {
                 tm_info = localtime(&file->last_accessed);
                 strftime(accessed_str, sizeof(accessed_str), "%Y-%m-%d %H:%M:%S", tm_info);
 
-                fprintf(fp, "    \"%s\": {\"owner\": \"%s\", \"ss_ip\": \"%s\", \"ss_port\": %d, \"created_at\": \"%s\", \"last_modified\": \"%s\", \"last_accessed\": \"%s\", \"last_accessed_by\": \"%s\", \"access\": [",
-                        file->filename, file->owner, file->ss_ip, file->ss_port, created_str, modified_str, accessed_str, file->last_accessed_by);
+                fprintf(fp, "    \"%s\": {\"owner\": \"%s\", \"ss_ip\": \"%s\", \"ss_port\": %d, \"created_at\": \"%s\", \"last_modified\": \"%s\", \"last_accessed\": \"%s\", \"last_accessed_by\": \"%s\", \"words\": %d, \"chars\": %d, \"bytes\": %d, \"access\": [",
+                        file->filename, file->owner, file->ss_ip, file->ss_port, created_str, modified_str, accessed_str, file->last_accessed_by, file->words, file->chars, file->bytes);
 
                 AccessEntry *entry = file->access_list;
                 int first_access = 1;
@@ -1661,6 +1674,11 @@ void load_metadata() {
                 } else {
                     strcpy(file->last_accessed_by, file->owner);
                 }
+                
+                // Load cached stats
+                file->words = parse_json_int(entry_buf, "words");
+                file->chars = parse_json_int(entry_buf, "chars");
+                file->bytes = parse_json_int(entry_buf, "bytes");
                 
                 file->access_list = NULL;
 
