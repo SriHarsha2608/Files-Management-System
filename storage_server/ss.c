@@ -19,6 +19,7 @@ char SNAP_DIR[1024];
 char LOG_DIR[1024];
 
 char NM_IP[INET_ADDRSTRLEN] = "127.0.0.1";  // Default, can be overridden by command-line
+char ADVERTISE_IP[INET_ADDRSTRLEN] = "";  // Optional: explicitly set IP to advertise
 #define NM_PORT 9000
 #define MAX_FILENAME 256
 #define MAX_MSG 4096
@@ -909,15 +910,27 @@ static void register_with_nm(void) {
         return;
     }
 
-    // Determine our local IP as seen by the NM (so NM gets the correct SS IP)
-    char local_ip[INET_ADDRSTRLEN] = "127.0.0.1";
-    struct sockaddr_in local_addr;
-    socklen_t local_len = sizeof(local_addr);
-    if (getsockname(sock, (struct sockaddr *)&local_addr, &local_len) == 0) {
-        if (inet_ntop(AF_INET, &local_addr.sin_addr, local_ip, sizeof(local_ip)) == NULL) {
+    // Determine our IP to advertise to clients
+    char local_ip[INET_ADDRSTRLEN];
+    
+    // If user provided explicit IP, use that
+    if (ADVERTISE_IP[0] != '\0') {
+        strncpy(local_ip, ADVERTISE_IP, sizeof(local_ip));
+        local_ip[sizeof(local_ip) - 1] = '\0';
+    } else {
+        // Auto-detect: use the local address from the socket connected to NM
+        struct sockaddr_in local_addr;
+        socklen_t local_len = sizeof(local_addr);
+        if (getsockname(sock, (struct sockaddr *)&local_addr, &local_len) == 0) {
+            if (inet_ntop(AF_INET, &local_addr.sin_addr, local_ip, sizeof(local_ip)) == NULL) {
+                strncpy(local_ip, "127.0.0.1", sizeof(local_ip));
+            }
+        } else {
             strncpy(local_ip, "127.0.0.1", sizeof(local_ip));
         }
     }
+    
+    printf("[SS] Registering with NM using IP: %s (port: %d)\n", local_ip, CLIENT_PORT);
 
     char *files_json = build_files_manifest();
     if (!files_json) {
@@ -1788,7 +1801,7 @@ static void *client_thread(void *arg) {
 
 int main(int argc, char *argv[]) {
     // Parse command line arguments
-    // Usage: ./ss [port] [nm_ip]
+    // Usage: ./ss [port] [nm_ip] [advertise_ip]
     if (argc > 1) {
         int port = atoi(argv[1]);
         if (port > 0 && port < 65536) {
@@ -1803,8 +1816,14 @@ int main(int argc, char *argv[]) {
         NM_IP[INET_ADDRSTRLEN - 1] = '\0';
         printf("[SS] Connecting to Name Server at %s:%d\n", NM_IP, NM_PORT);
     } else {
-        printf("[SS] Usage: %s [port] [nm_ip]\n", argv[0]);
+        printf("[SS] Usage: %s [port] [nm_ip] [advertise_ip]\n", argv[0]);
         printf("[SS] Using default Name Server IP: %s\n", NM_IP);
+    }
+    
+    if (argc > 3) {
+        strncpy(ADVERTISE_IP, argv[3], INET_ADDRSTRLEN - 1);
+        ADVERTISE_IP[INET_ADDRSTRLEN - 1] = '\0';
+        printf("[SS] Will advertise IP: %s\n", ADVERTISE_IP);
     }
 
     ensure_directories();
