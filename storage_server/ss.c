@@ -3,6 +3,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -97,6 +99,8 @@ static void log_event(const char *level, const char *ip, int port, const char *u
 static char *build_files_manifest(void);
 static void refresh_trailing_punctuation(WriteSession *session);
 static int find_sentence_index_with_hint(char **sentences, int count, const char *target, int hint_index);
+static int choose_non_loopback_ipv4(char *out, size_t out_size);
+static int is_loopback_address(const char *ip);
 
 void ensure_directories() {
     // Initialize path variables
@@ -108,6 +112,48 @@ void ensure_directories() {
     mkdir(DATA_DIR, 0777);
     mkdir(SNAP_DIR, 0777);
     mkdir(LOG_DIR, 0755);
+}
+
+static int is_loopback_address(const char *ip) {
+    if (!ip || !*ip) return 1;
+    return (strcmp(ip, "127.0.0.1") == 0 || strcmp(ip, "0.0.0.0") == 0);
+}
+
+static int choose_non_loopback_ipv4(char *out, size_t out_size) {
+    if (!out || out_size == 0) return 0;
+
+    struct ifaddrs *ifaddr = NULL;
+    if (getifaddrs(&ifaddr) == -1) {
+        return 0;
+    }
+
+    int found = 0;
+    for (struct ifaddrs *ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) {
+            continue;
+        }
+        if (ifa->ifa_flags & IFF_LOOPBACK) {
+            continue;
+        }
+
+        struct sockaddr_in *sa = (struct sockaddr_in *)ifa->ifa_addr;
+        char candidate[INET_ADDRSTRLEN];
+        if (!inet_ntop(AF_INET, &sa->sin_addr, candidate, sizeof(candidate))) {
+            continue;
+        }
+
+        if (is_loopback_address(candidate)) {
+            continue;
+        }
+
+        strncpy(out, candidate, out_size - 1);
+        out[out_size - 1] = '\0';
+        found = 1;
+        break;
+    }
+
+    freeifaddrs(ifaddr);
+    return found;
 }
 
 void build_filepath(char *dest, const char *filename) {
@@ -936,6 +982,17 @@ static void register_with_nm(void) {
             }
         } else {
             strncpy(local_ip, "127.0.0.1", sizeof(local_ip));
+        }
+
+        if (is_loopback_address(local_ip)) {
+            char detected[INET_ADDRSTRLEN];
+            if (choose_non_loopback_ipv4(detected, sizeof(detected))) {
+                strncpy(local_ip, detected, sizeof(local_ip) - 1);
+                local_ip[sizeof(local_ip) - 1] = '\0';
+                printf("[SS] Detected non-loopback IP %s for advertisement\n", local_ip);
+            } else {
+                printf("[SS] WARNING: Unable to find non-loopback interface, advertising %s\n", local_ip);
+            }
         }
     }
     
