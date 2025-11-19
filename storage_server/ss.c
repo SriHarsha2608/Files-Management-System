@@ -904,11 +904,20 @@ static void register_with_nm(void) {
         return;
     }
 
+    // Set socket timeout for both send and receive
+    struct timeval timeout;
+    timeout.tv_sec = 5;
+    timeout.tv_usec = 0;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
     if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("[SS] connect NM");
         close(sock);
         return;
     }
+    
+    printf("[SS] Connected to Name Server successfully\n");
 
     // Determine our IP to advertise to clients
     char local_ip[INET_ADDRSTRLEN];
@@ -967,12 +976,19 @@ static void register_with_nm(void) {
     }
     free(msg);
 
+    printf("[SS] Waiting for NM response...\n");
     char buf[256];
     ssize_t r = read(sock, buf, sizeof(buf) - 1);
     if (r > 0) {
         buf[r] = '\0';
         printf("[SS] NM reply: %s\n", buf);
         log_event("RESPONSE", "127.0.0.1", NM_PORT, "-", "REGISTER_SS", buf);
+    } else if (r == 0) {
+        printf("[SS] WARNING: Name Server closed connection without response\n");
+        log_event("ERROR", "127.0.0.1", NM_PORT, "-", "REGISTER_SS", "Connection closed");
+    } else {
+        perror("[SS] read NM response");
+        log_event("ERROR", "127.0.0.1", NM_PORT, "-", "REGISTER_SS", "Read timeout or error");
     }
 
     close(sock);
