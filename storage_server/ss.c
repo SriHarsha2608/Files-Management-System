@@ -909,6 +909,16 @@ static void register_with_nm(void) {
         return;
     }
 
+    // Determine our local IP as seen by the NM (so NM gets the correct SS IP)
+    char local_ip[INET_ADDRSTRLEN] = "127.0.0.1";
+    struct sockaddr_in local_addr;
+    socklen_t local_len = sizeof(local_addr);
+    if (getsockname(sock, (struct sockaddr *)&local_addr, &local_len) == 0) {
+        if (inet_ntop(AF_INET, &local_addr.sin_addr, local_ip, sizeof(local_ip)) == NULL) {
+            strncpy(local_ip, "127.0.0.1", sizeof(local_ip));
+        }
+    }
+
     char *files_json = build_files_manifest();
     if (!files_json) {
         files_json = strdup("[]");
@@ -924,7 +934,7 @@ static void register_with_nm(void) {
 
     int n = snprintf(msg, payload_len,
                      "{ \"cmd\":\"register_ss\", \"ip\":\"%s\", \"nm_port\":%d, \"client_port\":%d, \"files\":%s }\n",
-                     NM_IP, NM_PORT, CLIENT_PORT, files_json);
+                     local_ip, NM_PORT, CLIENT_PORT, files_json);
     free(files_json);
 
     if (n > 0) {
