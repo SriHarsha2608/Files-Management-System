@@ -631,19 +631,53 @@ void handle_register_client(int client_fd, const char *request, const char *clie
 }
 
 void handle_register_ss(int ss_fd, const char *request, const char *ss_ip) {
-    (void)ss_ip; // ss_ip currently unused; silence compiler warning
-    char ip[INET_ADDRSTRLEN] = {0};
-    parse_json_string(request, "ip", ip, sizeof(ip));
+    char advertised_ip[INET_ADDRSTRLEN] = {0};
+    parse_json_string(request, "ip", advertised_ip, sizeof(advertised_ip));
     int nm_port = parse_json_int(request, "nm_port");
     int client_port = parse_json_int(request, "client_port");
-    
+
+    // Decide which IP the name server should store for future connections.
+    char resolved_ip[INET_ADDRSTRLEN] = {0};
+    int advertised_valid = 0;
+    if (advertised_ip[0] != '\0') {
+        struct sockaddr_in tmp;
+        advertised_valid = (inet_pton(AF_INET, advertised_ip, &tmp.sin_addr) == 1);
+    }
+
+    int use_observed_ip = 0;
+    if (!advertised_valid || strcmp(advertised_ip, "0.0.0.0") == 0) {
+        use_observed_ip = 1;
+    } else if (strcmp(advertised_ip, "127.0.0.1") == 0 && ss_ip && strcmp(ss_ip, "127.0.0.1") != 0) {
+        use_observed_ip = 1;
+    } else if (strcmp(advertised_ip, "localhost") == 0 && ss_ip && strcmp(ss_ip, "127.0.0.1") != 0) {
+        use_observed_ip = 1;
+    }
+
+    if (!use_observed_ip && advertised_valid) {
+        strncpy(resolved_ip, advertised_ip, sizeof(resolved_ip) - 1);
+    } else if (ss_ip && *ss_ip) {
+        strncpy(resolved_ip, ss_ip, sizeof(resolved_ip) - 1);
+    }
+
+    if (resolved_ip[0] == '\0') {
+        const char *fallback = advertised_ip[0] ? advertised_ip : "127.0.0.1";
+        strncpy(resolved_ip, fallback, sizeof(resolved_ip) - 1);
+    }
+    resolved_ip[sizeof(resolved_ip) - 1] = '\0';
+
+    int used_advertised_ip = (!use_observed_ip && advertised_valid);
+
     pthread_mutex_lock(&ss_mutex);
     
-    // Check if this SS already exists (based on IP and client_port)
+    // Check if this SS already exists (based on IP/port, considering both advertised and observed values)
     int existing_index = -1;
     for (int i = 0; i < ss_count; i++) {
-        if (strcmp(storage_servers[i].ip, ip) == 0 && 
-            storage_servers[i].client_port == client_port) {
+        if (storage_servers[i].client_port != client_port) {
+            continue;
+        }
+        if ((strcmp(storage_servers[i].ip, resolved_ip) == 0) ||
+            (ss_ip && strcmp(storage_servers[i].ip, ss_ip) == 0) ||
+            (advertised_ip[0] && strcmp(storage_servers[i].ip, advertised_ip) == 0)) {
             existing_index = i;
             break;
         }
@@ -657,6 +691,8 @@ void handle_register_ss(int ss_fd, const char *request, const char *ss_ip) {
         storage_servers[ss_index].socket_fd = ss_fd;
         storage_servers[ss_index].active = 1;
         storage_servers[ss_index].connected_at = time(NULL);
+        strncpy(storage_servers[ss_index].ip, resolved_ip, sizeof(storage_servers[ss_index].ip) - 1);
+        storage_servers[ss_index].ip[sizeof(storage_servers[ss_index].ip) - 1] = '\0';
         
         // Free old files list
         if (storage_servers[ss_index].files) {
@@ -670,7 +706,8 @@ void handle_register_ss(int ss_fd, const char *request, const char *ss_ip) {
     } else if (ss_count < MAX_STORAGE_SERVERS) {
         // Add new SS entry
         ss_index = ss_count;
-        strcpy(storage_servers[ss_index].ip, ip);
+        strncpy(storage_servers[ss_index].ip, resolved_ip, sizeof(storage_servers[ss_index].ip) - 1);
+        storage_servers[ss_index].ip[sizeof(storage_servers[ss_index].ip) - 1] = '\0';
         storage_servers[ss_index].nm_port = nm_port;
         storage_servers[ss_index].client_port = client_port;
         storage_servers[ss_index].socket_fd = ss_fd;
@@ -721,10 +758,18 @@ void handle_register_ss(int ss_fd, const char *request, const char *ss_ip) {
         }
     }
     
+    if (!used_advertised_ip) {
+        char warn_msg[512];
+        snprintf(warn_msg, sizeof(warn_msg),
+                 "Storage Server advertised '%s' but using observed IP %s",
+                 advertised_ip[0] ? advertised_ip : "<none>", resolved_ip);
+        log_message("INFO", warn_msg, resolved_ip, client_port, "SS");
+    }
+
     char log_msg[512];
     if (existing_index >= 0) {
-        snprintf(log_msg, sizeof(log_msg), "Storage Server re-registered: %s:%d (was offline)", ip, client_port);
-        log_message("INFO", log_msg, ip, client_port, "SS");
+        snprintf(log_msg, sizeof(log_msg), "Storage Server re-registered: %s:%d (was offline)", resolved_ip, client_port);
+        log_message("INFO", log_msg, resolved_ip, client_port, "SS");
         
         // Update all files that belong to this SS with new connection info
         pthread_mutex_lock(&files_mutex);
@@ -733,9 +778,9 @@ void handle_register_ss(int ss_fd, const char *request, const char *ss_ip) {
             HashNode *node = file_hash_table[i];
             while (node) {
                 FileMetadata *file = node->file;
-                if (file->active && strcmp(file->ss_ip, ip) == 0 && file->ss_port == client_port) {
+                if (file->active && strcmp(file->ss_ip, resolved_ip) == 0 && file->ss_port == client_port) {
                     // File belongs to this SS - ensure it has the correct info
-                    strcpy(file->ss_ip, ip);
+                    strcpy(file->ss_ip, resolved_ip);
                     file->ss_port = client_port;
                     
                     // Remove from cache to force fresh lookup
@@ -744,8 +789,8 @@ void handle_register_ss(int ss_fd, const char *request, const char *ss_ip) {
                     
                     char update_msg[256];
                     snprintf(update_msg, sizeof(update_msg), "Updated file mapping: %s -> %s:%d", 
-                             file->filename, ip, client_port);
-                    log_message("INFO", update_msg, ip, client_port, "SS");
+                             file->filename, resolved_ip, client_port);
+                    log_message("INFO", update_msg, resolved_ip, client_port, "SS");
                 }
                 node = node->next;
             }
@@ -753,10 +798,10 @@ void handle_register_ss(int ss_fd, const char *request, const char *ss_ip) {
         pthread_mutex_unlock(&files_mutex);
         
         snprintf(log_msg, sizeof(log_msg), "Re-registration complete: %d files updated", files_updated);
-        log_message("INFO", log_msg, ip, client_port, "SS");
+        log_message("INFO", log_msg, resolved_ip, client_port, "SS");
     } else {
-        snprintf(log_msg, sizeof(log_msg), "Storage Server registered: %s:%d", ip, client_port);
-        log_message("INFO", log_msg, ip, client_port, "SS");
+        snprintf(log_msg, sizeof(log_msg), "Storage Server registered: %s:%d", resolved_ip, client_port);
+        log_message("INFO", log_msg, resolved_ip, client_port, "SS");
     }
     
     send_response(ss_fd, "{\"status\":\"OK\",\"msg\":\"SS Registered successfully\"}");
