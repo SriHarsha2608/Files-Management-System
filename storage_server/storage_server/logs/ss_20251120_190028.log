@@ -1,0 +1,3 @@
+[2025-11-20 19:00:28] [INFO] IP=0.0.0.0 PORT=9100 USER=- CMD=START MSG=Storage server starting
+[2025-11-20 19:00:28] [REQUEST] IP=127.0.0.1 PORT=9000 USER=- CMD=REGISTER_SS MSG={ "cmd":"register_ss", "ip":"172.22.78.148", "nm_port":9000, "client_port":9100, "files":[] }
+[2025-11-20 19:00:28] [RESPONSE] IP=127.0.0.1 PORT=9000 USER=- CMD=REGISTER_SS MSG={"status":"OK","msg":"SS Registered successfully"}

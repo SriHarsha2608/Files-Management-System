@@ -14,6 +14,16 @@ CLIENT_BIN = $(CLIENT_DIR)/client
 NM_BIN = $(NM_DIR)/nm
 SS_BIN = $(SS_DIR)/ss
 
+# Client directories
+CLIENT_SRC_DIR = $(CLIENT_DIR)/src
+CLIENT_INC_DIR = $(CLIENT_DIR)/include
+CLIENT_OBJ_DIR = $(CLIENT_DIR)/obj
+
+# Name server directories
+NM_SRC_DIR = $(NM_DIR)/src
+NM_INC_DIR = $(NM_DIR)/include
+NM_OBJ_DIR = $(NM_DIR)/obj
+
 # Storage server directories
 SS_SRC_DIR = $(SS_DIR)/src
 SS_INC_DIR = $(SS_DIR)/include
@@ -24,14 +34,22 @@ SS_OBJS = $(SS_OBJ_DIR)/ss_main.o $(SS_OBJ_DIR)/ss_file_ops.o $(SS_OBJ_DIR)/ss_l
           $(SS_OBJ_DIR)/ss_session.o $(SS_OBJ_DIR)/ss_utils.o $(SS_OBJ_DIR)/ss_handlers.o \
           $(SS_OBJ_DIR)/ss_write_handlers.o $(SS_OBJ_DIR)/ss_network.o
 
+# Client object files
+CLIENT_OBJS = $(CLIENT_OBJ_DIR)/client_main.o $(CLIENT_OBJ_DIR)/client_network.o \
+			  $(CLIENT_OBJ_DIR)/client_commands.o $(CLIENT_OBJ_DIR)/client_utils.o
+
+# Name server object files
+NM_OBJS = $(NM_OBJ_DIR)/nm_main.o $(NM_OBJ_DIR)/nm_cache.o $(NM_OBJ_DIR)/nm_handlers.o \
+		  $(NM_OBJ_DIR)/nm_logging.o $(NM_OBJ_DIR)/nm_metadata.o $(NM_OBJ_DIR)/nm_network.o
+
 # Targets
 all: $(CLIENT_BIN) $(NM_BIN) $(SS_BIN)
 
-$(CLIENT_BIN): $(CLIENT_DIR)/client.c
-	$(CC) $(CFLAGS) -o $(CLIENT_BIN) $(CLIENT_DIR)/client.c $(LDFLAGS)
+$(CLIENT_BIN): $(CLIENT_OBJS)
+	$(CC) $(CFLAGS) -o $(CLIENT_BIN) $(CLIENT_OBJS) $(LDFLAGS)
 
-$(NM_BIN): $(NM_DIR)/nm.c
-	$(CC) $(CFLAGS) -o $(NM_BIN) $(NM_DIR)/nm.c $(LDFLAGS)
+$(NM_BIN): $(NM_OBJS)
+	$(CC) $(CFLAGS) -o $(NM_BIN) $(NM_OBJS) $(LDFLAGS)
 
 # Modular storage server compilation
 $(SS_BIN): $(SS_OBJS)
@@ -41,6 +59,14 @@ $(SS_BIN): $(SS_OBJS)
 $(SS_OBJ_DIR)/%.o: $(SS_SRC_DIR)/%.c
 	$(CC) $(CFLAGS) -I$(SS_INC_DIR) -c -o $@ $<
 
+# Compile client source files with include path
+$(CLIENT_OBJ_DIR)/%.o: $(CLIENT_SRC_DIR)/%.c
+	$(CC) $(CFLAGS) -I$(CLIENT_INC_DIR) -c -o $@ $<
+
+# Compile name server source files with include path
+$(NM_OBJ_DIR)/%.o: $(NM_SRC_DIR)/%.c
+	$(CC) $(CFLAGS) -I$(NM_INC_DIR) -c -o $@ $<
+
 # Convenience aliases
 client: $(CLIENT_BIN)
 nm: $(NM_BIN)
@@ -48,6 +74,8 @@ ss: $(SS_BIN)
 
 clean:
 	rm -f $(CLIENT_BIN) $(NM_BIN) $(SS_BIN)
+	rm -f $(CLIENT_OBJ_DIR)/*.o
+	rm -f $(NM_OBJ_DIR)/*.o
 	rm -f $(SS_OBJ_DIR)/*.o
 	rm -rf $(NM_DIR)/logs/
 	rm -rf $(SS_DIR)/logs/
