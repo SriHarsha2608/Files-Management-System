@@ -188,8 +188,21 @@ void handle_update(int client, int word_index, const char *content,
         return;
     }
     
-    if (content_punct != 0) {
-        session->trailing_punct = content_punct;
+    // Reattach punctuation to words that won't end up at the sentence end
+    // Only the final word in the sentence should have its punctuation stripped
+    if (content_punct != 0 && new_word_count > 0) {
+        // Put punctuation back on the last new word
+        // It will be stripped later by refresh_trailing_punctuation if it becomes the last word
+        char *last_word = new_words[new_word_count - 1];
+        size_t len = strlen(last_word);
+        char *with_punct = malloc(len + 2);
+        if (with_punct) {
+            strcpy(with_punct, last_word);
+            with_punct[len] = content_punct;
+            with_punct[len + 1] = '\0';
+            free(new_words[new_word_count - 1]);
+            new_words[new_word_count - 1] = with_punct;
+        }
     }
     
     if (new_word_count == 0 && !replace_word) {
