@@ -1,4 +1,3 @@
-//AI code starts
 #include "client_common.h"
 #include "client_commands.h"
 #include "client_network.h"
@@ -178,4 +177,3 @@ int main(int argc, char *argv[]) {
 
     return 0;
 }
-//AI code ends

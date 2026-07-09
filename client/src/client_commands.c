@@ -1,4 +1,3 @@
-//AI code starts
 #include "client_commands.h"
 #include "client_network.h"
 #include "client_utils.h"
@@ -969,4 +968,3 @@ static void print_view_response(const char *response, const char *flags) {
         }
     }
 }
-//AI code ends

@@ -1,4 +1,3 @@
-//AI code starts
 #include "client_network.h"
 
 int connect_to_nm(void) {
@@ -82,4 +81,3 @@ char *receive_message(int fd) {
     buffer[bytes_read] = '\0';
     return buffer;
 }
-//AI code ends

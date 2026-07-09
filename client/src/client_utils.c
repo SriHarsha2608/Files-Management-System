@@ -1,4 +1,3 @@
-//AI code starts
 #include "client_utils.h"
 
 void parse_json_string(const char *json, const char *key, char *value, int max_len) {
@@ -92,4 +91,3 @@ int parse_json_int(const char *json, const char *key) {
 
     return atoi(pos);
 }
-//AI code ends
